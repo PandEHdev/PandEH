@@ -135,7 +135,7 @@ AVIF and HEIC are decoded by Windows once Microsoft's free extensions are instal
 
 ## Development
 
-`BUILDING.md` says what to install and how to build it. `CLAUDE.md` has the project's rules and checks, for contributors and for Claude Code. To report a security problem, see `SECURITY.md`.
+`BUILDING.md` says what to install and how to build it. `AGENTS.md` has the project's rules and checks, for contributors and their coding assistants. To report a security problem, see `SECURITY.md`.
 
 | Crate | What it is |
 | --- | --- |
