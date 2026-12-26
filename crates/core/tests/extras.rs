@@ -293,10 +293,10 @@ fn delete_queue_permanent_and_trash_folder() {
     trash::queue(&conn, b).unwrap();
     let q = trash::queued(&conn).unwrap();
     assert_eq!(q.len(), 2);
-    assert_eq!(
-        q.iter().map(|q| q.reason.as_str()).collect::<Vec<_>>(),
-        [trash::reason::BY_YOU, trash::reason::DUPLICATE]
-    );
+    // By gallery: queued in the same millisecond, either may be listed first.
+    let reason = |id: i64| &q.iter().find(|q| q.gallery_id == id).unwrap().reason;
+    assert_eq!(reason(a), trash::reason::BY_YOU);
+    assert_eq!(reason(b), trash::reason::DUPLICATE);
     assert!(q.iter().all(|q| q.added_at > 0));
     trash::unqueue(&conn, b).unwrap();
     assert_eq!(
