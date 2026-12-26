@@ -40,10 +40,13 @@ It's a single Windows program, written in Rust with a GPU-drawn interface (egui)
 ![Tag highlights: chosen tags coloured in the list, set up as on E-Hentai's My Tags](docs/screenshots/tag-highlights.png)
 
 **Online lookup** (off until you switch it on)
-- Searches E-Hentai/ExHentai, panda.chaika.moe and HentaiNexus for each gallery by title and page count, then imports its tags, title and category.
+- Searches E-Hentai/ExHentai, panda.chaika.moe, Koakuma and HentaiNexus for each gallery by title and page count, then imports its tags, title and category.
 - Sure matches are accepted; the rest wait in a review view that shows candidate covers side by side and can compare pages.
 - Paced to stay well within each site's limits: a queue that survives restarts, a daily cap, back-off on errors, and a full stop on a ban notice.
-- Optional sign-ins (for ExHentai, favorites and HentaiNexus downloads) are kept in Windows Credential Manager and sent only to their own site.
+- Optional sign-ins (for ExHentai, favorites, Koakuma and HentaiNexus downloads) are kept in Windows Credential Manager and sent only to their own site.
+
+**AI check** (optional)
+- A language model, on your own computer by default (Ollama, for one), goes through the galleries waiting for review and suggests an answer for each. Nothing changes until you accept it.
 
 **Browser companion and downloads**
 - A userscript for Violentmonkey or Tampermonkey, installed from Settings, adds buttons to gallery pages on E-Hentai, ExHentai, Koakuma, panda.chaika.moe and HentaiNexus. They send the gallery to PandEH to link and tag, and show when you already have it or an older version of it.
@@ -67,12 +70,16 @@ It's a single Windows program, written in Rust with a GPU-drawn interface (egui)
 **Privacy**
 - An optional launch password, a panic key (F12) that hides the window at once, and blurred thumbnails (Ctrl+B).
 - Nothing it picks or opens is added to Windows' Recent items.
-- Offline by default: no telemetry and no update checks. The network is used only by the lookup and downloads you switch on.
+- Offline by default: no telemetry and no update checks. The network is used only by what you switch on or start: the lookup, downloads, the AI check and installing an upscaler.
 - Your library files are never changed except by tools you run: delete, rename, pack/unpack and the repair tools. Tags and progress live in the index, not in your gallery folders.
 
 ## Getting started
 
-Download the zip from the **Releases** page, unpack it anywhere and run `pandeh.exe` (Windows 10 or 11; nothing to install). Or build it with Rust:
+Download the zip from the **Releases** page, unpack it anywhere and run `pandeh.exe` (Windows 10 or 11, 64-bit; nothing to install). There is no download for Linux or macOS yet.
+
+Windows will probably say **Windows protected your PC**, as it does for programs that aren't signed and not widely known yet: **More info → Run anyway**. The zip is built from this code by GitHub itself. To check that yours is that file, compare its SHA-256 with the one in the release's notes (`Get-FileHash <zip>` in PowerShell), or, with GitHub's command-line tool, run `gh attestation verify <zip> --repo PandEHdev/PandEH`.
+
+Or build it with Rust:
 
 ```
 cargo build --release
@@ -88,6 +95,12 @@ On first start, a short setup walks through library folders, online lookup, sign
 3. For the browser buttons and downloads, install a userscript manager in your browser, then use **Install the userscript** under Browser companion in Settings.
 
 App data (index, thumbnails, page cache, backups, logs) lives in `%LOCALAPPDATA%\PandEH`. A file named `portable` beside the executable moves it to a `data` folder there instead.
+
+**To update**, quit PandEH, put the new `pandeh.exe` in place of the old one and start it. Your data stays as it is, but an older version may not open it afterwards, so export or back up first if you might go back. PandEH doesn't look for updates itself. **To remove it**, use **Settings → Remove PandEH's data**, then delete the program. Your galleries aren't touched.
+
+## Problems and ideas
+
+Open an [issue](https://github.com/PandEHdev/PandEH/issues). For a bug, **Copy a problem report** (click the status bar) gathers what helps and leaves out titles, links and folder names. Issues are public, so please don't put real gallery data, sign-ins or keys in them. Security problems: see [SECURITY.md](SECURITY.md).
 
 ## Keyboard
 
@@ -122,7 +135,7 @@ AVIF and HEIC are decoded by Windows once Microsoft's free extensions are instal
 
 ## Development
 
-`BUILDING.md` says what to install and how to build it.
+`BUILDING.md` says what to install and how to build it. `CLAUDE.md` has the project's rules and checks, for contributors and for Claude Code. To report a security problem, see `SECURITY.md`.
 
 | Crate | What it is |
 | --- | --- |
@@ -146,8 +159,24 @@ target\release\pandeh --data-dir <dir> --no-scan --bench-reader 25
 
 The icon is drawn in `crates/app/assets/icon.svg`. `icon.ico` and `icon-256.png` beside it are rendered from it, and the build puts the icon into the executable.
 
+## Not affiliated
+
+PandEH is an independent project. It isn't made, endorsed or supported by E-Hentai, ExHentai, panda.chaika.moe, Koakuma, HentaiNexus or anyone else it can work with. It contains no galleries and offers none: it manages files you already have, and what you download, and from where, is up to you. It is meant for adults; much of what those sites hold is for adults only.
+
 ## License and credits
 
 MIT; see [LICENSE](LICENSE). What changed in each version: [CHANGELOG.md](CHANGELOG.md).
+
+PandEH is built with the work of many others. Among them:
+
+- [egui](https://github.com/emilk/egui) by Emil Ernerfeldt and contributors, the whole interface, drawn through [wgpu](https://github.com/gfx-rs/wgpu)
+- [SQLite](https://sqlite.org), through [rusqlite](https://github.com/rusqlite/rusqlite), the library's index
+- [image](https://github.com/image-rs/image), [zune-jpeg](https://github.com/etemesi254/zune-image), [libwebp](https://developers.google.com/speed/webp), [jxl-oxide](https://github.com/tirr-c/jxl-oxide), [psd](https://github.com/chinedufn/psd) and [fast_image_resize](https://github.com/Cykooz/fast_image_resize), the pictures
+- [ureq](https://github.com/algesten/ureq) and [rustls](https://github.com/rustls/rustls), the online lookup; [zip](https://github.com/zip-rs/zip2), the archives; [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), knowing a gallery by its contents
+- the fonts Ubuntu Light, [Hack](https://github.com/source-foundry/Hack), Noto Emoji and [emoji-icon-font](https://github.com/jslegers/emoji-icon-font)
+
+Every library built in, with its copyright notices and license: [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt), also in Help → About.
+
+The optional upscalers are separate programs, downloaded from their own releases only when you ask for one: [waifu2x-ncnn-vulkan](https://github.com/nihui/waifu2x-ncnn-vulkan) and [realcugan-ncnn-vulkan](https://github.com/nihui/realcugan-ncnn-vulkan) by nihui, and [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) by Xintao Wang. Videos open in your own player; none is included.
 
 Written with [Claude Code](https://claude.com/claude-code) by Anthropic.

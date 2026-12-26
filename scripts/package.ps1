@@ -5,7 +5,7 @@
 # The build is made in its own target folder with the source paths that Rust
 # keeps for error messages rewritten, so the executable carries no trace of the
 # folders (or user name) it was built from. The zip holds only the program,
-# README, license and a short start-here note: no settings, index or sign-ins.
+# README, licenses and a short start-here note: no settings, index or sign-ins.
 
 #   -TestLibrary: also put a small generated library beside the program, for trying it
 #   out (a VM, say): dist\PandEH-<version>-windows-x64-test-library.zip
@@ -77,7 +77,7 @@ $name = "PandEH-$label-windows-x64"
 $stage = Join-Path $root "target\package\$name"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory $stage | Out-Null
-Copy-Item $exe, README.md, CHANGELOG.md, LICENSE $stage
+Copy-Item $exe, README.md, CHANGELOG.md, LICENSE, THIRD-PARTY-LICENSES.txt $stage
 # The note is shared with the CI release build (where a workflow makes the zip itself).
 (Get-Content -Raw -Encoding utf8 (Join-Path $PSScriptRoot 'start-here.txt')).Replace('{label}', $label) |
     Set-Content -Encoding utf8 -NoNewline (Join-Path $stage 'Start here.txt')

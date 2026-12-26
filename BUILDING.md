@@ -1,7 +1,7 @@
 # Building PandEH
 
-PandEH is written in Rust. Windows is the platform it is made and tested for; it
-also builds on Linux (where the tests run too) and macOS (build only).
+PandEH is written in Rust. Windows is the platform it is made and tested
+for. Linux and macOS are not released or supported yet; what is known of them is below.
 
 ## Windows
 
@@ -50,13 +50,18 @@ sudo apt-get install -y build-essential pkg-config libgtk-3-dev libxkbcommon-dev
 cargo build --release
 ```
 
-Some features are Windows-only (the Recycle Bin, AVIF and HEIC through Windows'
+It builds, but not all of its tests pass there yet. Some features are Windows-only (the Recycle Bin, AVIF and HEIC through Windows'
 decoders, the browser list for links); the rest works.
 
 ## macOS
 
 `cargo build --release` with the Xcode command-line tools installed
-(`xcode-select --install`). It builds; it is not tested there.
+(`xcode-select --install`). It is not tested there.
+
+## After changing a dependency
+
+`python scripts/third-party.py` writes `THIRD-PARTY-LICENSES.txt` anew: the libraries built
+into the program, with their notices. A test fails when it is out of date.
 
 ## Where things are
 

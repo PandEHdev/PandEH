@@ -209,8 +209,11 @@ impl Default for HelpUi {
 /// The About page's id: not a topic of help.md, drawn by `about`.
 pub const ABOUT: &str = "about";
 const LICENSE: &str = include_str!("../../../LICENSE");
+/// The libraries and fonts built in, with their notices (made by scripts/third-party.py).
+const THIRD_PARTY: &str = include_str!("../../../THIRD-PARTY-LICENSES.txt");
 
-/// The About page: the icon, the version, where the source is, and the license.
+/// The About page: the icon, the version, where the source is, the license, and those of
+/// what it is built with.
 fn about(help: &mut HelpUi, ui: &mut egui::Ui) {
     let icon = help.icon.get_or_insert_with(|| {
         let img = image::load_from_memory_with_format(
@@ -243,11 +246,8 @@ fn about(help: &mut HelpUi, ui: &mut egui::Ui) {
         .spacing([16.0, 6.0])
         .show(ui, |ui| {
             ui.label("Source code");
-            // Filled in from Cargo.toml's `repository` once the project is published.
-            match env!("CARGO_PKG_REPOSITORY") {
-                "" => ui.weak("GitHub (not published yet)"),
-                url => ui.hyperlink_to(url, url),
-            };
+            let url = env!("CARGO_PKG_REPOSITORY");
+            ui.hyperlink_to(url, url);
             ui.end_row();
             ui.label("License");
             ui.label("MIT (below)");
@@ -279,6 +279,27 @@ fn about(help: &mut HelpUi, ui: &mut egui::Ui) {
     ui.add_space(2.0);
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.add(egui::Label::new(RichText::new(LICENSE.trim()).monospace().size(12.0)).wrap());
+    });
+    ui.add_space(12.0);
+    ui.label(RichText::new("Third-party software").size(16.0).strong());
+    ui.add_space(2.0);
+    ui.label("PandEH is built with the work of many others: egui, wgpu, SQLite, image, libwebp, jxl-oxide, ureq, rustls and more. All of it, with its copyright notices and licenses:");
+    ui.add_space(2.0);
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        // Thousands of lines: only those in view are drawn.
+        static LINES: std::sync::LazyLock<Vec<&str>> =
+            std::sync::LazyLock::new(|| THIRD_PARTY.lines().collect());
+        let font = egui::FontId::monospace(12.0);
+        let row = ui.fonts_mut(|f| f.row_height(&font));
+        egui::ScrollArea::both()
+            .id_salt("about-third-party")
+            .max_height(320.0)
+            .auto_shrink([false, true])
+            .show_rows(ui, row, LINES.len(), |ui, rows| {
+                for line in &LINES[rows] {
+                    ui.add(egui::Label::new(RichText::new(*line).font(font.clone())).extend());
+                }
+            });
     });
 }
 
@@ -628,6 +649,35 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Not up to date: run scripts/third-party.py.
+    #[test]
+    fn the_third_party_list_is_of_the_libraries_in_use() {
+        let lock = include_str!("../../../Cargo.lock").replace("\r\n", "\n");
+        let list = THIRD_PARTY.split_once("\nLIBRARIES\n").unwrap().1;
+        let mut n = 0;
+        for line in list.lines().skip(1).take_while(|l| !l.is_empty()) {
+            let mut w = line.split_whitespace();
+            let (name, version) = (w.next().unwrap(), w.next().unwrap());
+            let entry = format!("name = \"{name}\"\nversion = \"{version}\"\n");
+            assert!(
+                lock.contains(&entry),
+                "{name} {version} is not in Cargo.lock"
+            );
+            n += 1;
+        }
+        assert!(n > 200, "{n} libraries");
+        // What the program names itself is in it.
+        for name in include_str!("../../core/Cargo.toml")
+            .lines()
+            .chain(include_str!("../../lookup/Cargo.toml").lines())
+            .take_while(|l| !l.starts_with("[dev-"))
+            .filter_map(|l| l.split_once([' ', '.']).map(|(n, _)| n))
+            .filter(|n| lock.contains(&format!("name = \"{n}\"\n")) && !n.starts_with("pandeh"))
+        {
+            assert!(list.contains(&format!("\n{name} ")), "{name} is not listed");
+        }
+    }
 
     #[test]
     fn every_topic_parses_and_every_link_leads_somewhere() {

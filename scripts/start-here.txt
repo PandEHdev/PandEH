@@ -2,6 +2,9 @@ PandEH {label}
 
 Run pandeh.exe. No installation is needed, and nothing is written to the registry.
 
+Windows may say "Windows protected your PC", as PandEH isn't signed: More info > Run
+anyway. README.md says how to check that the zip is the one GitHub built.
+
 First run: the Setup window walks through the main settings (each step can be skipped;
 it is in Tools > Setup wizard later). Add the folder that holds your galleries there,
 or in Settings > Library folders... Mark your unread folder as an inbox.

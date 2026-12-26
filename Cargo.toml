@@ -6,6 +6,7 @@ members = ["crates/core", "crates/cli", "crates/app", "crates/lookup"]
 version = "1.0.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/PandEHdev/PandEH"
 
 [workspace.lints.clippy]
 # Left as they are on purpose (2026-11-26): long types and argument lists that read well

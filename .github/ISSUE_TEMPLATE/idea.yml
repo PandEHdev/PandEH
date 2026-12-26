@@ -1,0 +1,11 @@
+name: Idea
+description: Something PandEH could do, or do better
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to be able to do?
+      description: What you're trying to get done helps more than how it should look. Please leave out gallery titles and links.
+    validations:
+      required: true

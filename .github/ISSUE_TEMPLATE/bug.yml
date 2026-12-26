@@ -1,0 +1,38 @@
+name: Bug report
+description: Something in PandEH doesn't work as it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. Please leave out gallery titles, artists, links and folder names, and never post sign-ins, cookies or keys. Look over screenshots for them too.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can it be made to happen again?
+      placeholder: |
+        1. Open …
+        2. Click …
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Help → About → Copy version
+      placeholder: PandEH 1.0.0 (windows x86_64), graphics card
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Problem report
+      description: >-
+        Click the status bar at the bottom of PandEH to open the Activity log, keep "Leave out
+        gallery data" ticked, click "Copy a problem report" and paste it here. Read it through
+        before you send it.
+      render: text
