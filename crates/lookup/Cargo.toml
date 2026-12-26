@@ -1,0 +1,27 @@
+[package]
+name = "pandeh-lookup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "pandeh_lookup"
+
+[dependencies]
+pandeh-core = { path = "../core" }
+anyhow.workspace = true
+serde_json.workspace = true
+fastrand.workspace = true
+ureq = "3"
+# The browser companion's key.
+getrandom = "0.4"
+zip.workspace = true
+image.workspace = true
+keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+sha1_smol = "1"
+
+[lints]
+workspace = true

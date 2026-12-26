@@ -1,0 +1,36 @@
+# A version tag (v1.0.0) becomes a draft release with the Windows zip attached, built here
+# on GitHub's own machine by scripts\package.ps1. The notes are the version's section of
+# CHANGELOG.md. Look the draft over on the Releases page, then publish it there.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    if: github.server_url == 'https://github.com'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: The tag is the version in Cargo.toml
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, but Cargo.toml says $version"; exit 1; }
+          awk -v v="$version" '/^## /{on = ($2 == v); next} on' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md || { echo "CHANGELOG.md has no text for $version"; exit 1; }
+      - name: Test
+        run: cargo test --workspace
+      - name: Build and zip
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File scripts\package.ps1
+      - name: Draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.zip --draft --verify-tag --title "PandEH ${GITHUB_REF_NAME#v}" --notes-file notes.md

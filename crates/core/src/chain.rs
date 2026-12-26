@@ -1,0 +1,342 @@
+//! Version chains on the site. A gallery updated on E-Hentai becomes a new
+//! gallery (a new number) whose parent is the old one; every version shares the
+//! number of the first. The site's metadata says, for each gallery, the first
+//! version and the newest (current) one. With that recorded for linked galleries:
+//! - the library's copies of one work are known to belong together, even when
+//!   each is linked to a different version;
+//! - the newest copy in the library is the one marked when the site has a newer
+//!   version still ("newer version", with the link to it);
+//! - older copies are marked as having a newer copy in the library ("newer copy").
+
+use crate::internal;
+use anyhow::Result;
+use rusqlite::{params, Connection, OptionalExtension};
+
+/// Record what the site says about a linked gallery's versions, and mark its chain again.
+pub fn record(
+    conn: &Connection,
+    gallery_id: i64,
+    gid: i64,
+    first: i64,
+    current: i64,
+    current_url: &str,
+    now_ms: i64,
+) -> Result<()> {
+    let old_first: Option<i64> = conn
+        .query_row(
+            "SELECT first_gid FROM gallery_chain WHERE gallery_id=?1",
+            [gallery_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    conn.execute(
+        "INSERT INTO gallery_chain(gallery_id, gid, first_gid, current_gid, current_url, checked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(gallery_id) DO UPDATE SET gid=?2, first_gid=?3, current_gid=?4, current_url=?5, checked_at=?6",
+        params![gallery_id, gid, first, current, current_url, now_ms],
+    )?;
+    if let Some(f) = old_first.filter(|f| *f != first) {
+        recompute(conn, f)?;
+    }
+    recompute(conn, first)
+}
+
+/// The gallery is no longer linked: out of its chain.
+pub fn forget(conn: &Connection, gallery_id: i64) -> Result<()> {
+    let first: Option<i64> = conn
+        .query_row(
+            "SELECT first_gid FROM gallery_chain WHERE gallery_id=?1",
+            [gallery_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    conn.execute(
+        "DELETE FROM gallery_chain WHERE gallery_id=?1",
+        [gallery_id],
+    )?;
+    internal::set(conn, gallery_id, internal::NEWER_COPY, false)?;
+    if let Some(f) = first {
+        recompute(conn, f)?;
+    }
+    Ok(())
+}
+
+/// Mark one chain's galleries: the newest copy in the library gets "newer version"
+/// when the site has a newer one still; every older copy gets "newer copy".
+pub fn recompute(conn: &Connection, first: i64) -> Result<()> {
+    let rows: Vec<(i64, i64, i64, bool)> = {
+        let mut st = conn.prepare_cached(
+            "SELECT c.gallery_id, c.gid, c.current_gid, g.missing FROM gallery_chain c JOIN galleries g ON g.id=c.gallery_id WHERE c.first_gid=?1",
+        )?;
+        let rows = st.query_map([first], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let newest_here = rows.iter().filter(|r| !r.3).map(|r| r.1).max().unwrap_or(0);
+    let newest_on_site = rows.iter().map(|r| r.2.max(r.1)).max().unwrap_or(0);
+    for (gallery_id, gid, _, missing) in rows {
+        let older_copy = !missing && gid < newest_here;
+        internal::set(conn, gallery_id, internal::NEWER_COPY, older_copy)?;
+        internal::set(
+            conn,
+            gallery_id,
+            internal::NEWER_VERSION,
+            !missing && !older_copy && newest_on_site > gid,
+        )?;
+    }
+    Ok(())
+}
+
+/// Mark every chain again (after a scan: copies may have been deleted or come back).
+pub fn recompute_all(conn: &Connection) -> Result<usize> {
+    let firsts: Vec<i64> = {
+        let mut st = conn.prepare("SELECT DISTINCT first_gid FROM gallery_chain")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for f in &firsts {
+        recompute(conn, *f)?;
+    }
+    Ok(firsts.len())
+}
+
+/// One gallery's place in its chain, for the Details panel.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Place {
+    /// The newest version on the site, when it is newer than every copy here.
+    pub newest_on_site: Option<String>,
+    /// The other copies here, newest first: (gallery id, title, newer than this one).
+    pub copies: Vec<(i64, String, bool)>,
+}
+
+pub fn place(conn: &Connection, gallery_id: i64) -> Result<Option<Place>> {
+    let Some((gid, first)): Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT gid, first_gid FROM gallery_chain WHERE gallery_id=?1",
+            [gallery_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let mut place = Place::default();
+    let mut st = conn.prepare_cached(
+        "SELECT c.gallery_id, c.gid, c.current_gid, c.current_url, g.display_title, g.missing FROM gallery_chain c JOIN galleries g ON g.id=c.gallery_id
+          WHERE c.first_gid=?1 ORDER BY c.gid DESC",
+    )?;
+    let rows = st.query_map([first], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, i64>(5)? != 0,
+        ))
+    })?;
+    let mut newest_here = gid;
+    let mut newest: Option<(i64, String)> = None;
+    for row in rows {
+        let (id, other_gid, current, url, title, missing) = row?;
+        if current > newest.as_ref().map_or(0, |n| n.0) && !url.is_empty() {
+            newest = Some((current, url));
+        }
+        if missing {
+            continue;
+        }
+        newest_here = newest_here.max(other_gid);
+        if id != gallery_id {
+            place.copies.push((id, title, other_gid > gid));
+        }
+    }
+    place.newest_on_site = newest.filter(|n| n.0 > newest_here).map(|n| n.1);
+    Ok(Some(place))
+}
+
+/// What the site says of two copies here: versions of one gallery (the same first
+/// version), and which of the two it has as the newer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pair {
+    /// One gallery's versions, `b` the newer upload.
+    BNewer,
+    /// One gallery's versions, `a` the newer upload.
+    ANewer,
+    /// Linked to the same version on the site.
+    Same,
+}
+
+/// Whether the site has the galleries linked to `a` and `b` as versions of one gallery;
+/// None when either is not linked (or its versions not read yet), or they are not.
+pub fn pair(conn: &Connection, a: i64, b: i64) -> Result<Option<Pair>> {
+    let get = |id: i64| -> Result<Option<(i64, i64)>> {
+        Ok(conn
+            .prepare_cached("SELECT gid, first_gid FROM gallery_chain WHERE gallery_id=?1")?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?)
+    };
+    let (Some((ga, fa)), Some((gb, fb))) = (get(a)?, get(b)?) else {
+        return Ok(None);
+    };
+    if fa != fb {
+        return Ok(None);
+    }
+    Ok(Some(match ga.cmp(&gb) {
+        std::cmp::Ordering::Less => Pair::BNewer,
+        std::cmp::Ordering::Greater => Pair::ANewer,
+        std::cmp::Ordering::Equal => Pair::Same,
+    }))
+}
+
+/// Copies here that the site's version history says a newer copy here replaces: (older
+/// copy, the newest copy of its gallery here), for every copy linked to an older version
+/// of a gallery than another copy on disk is. Left out: copies already in the delete
+/// queue, and pairs said not to be versions (or duplicates).
+/// Two copies here a site's pages say are an older and a newer version of one gallery
+/// (for sites whose version history is read from their pages, see `version_links`).
+pub fn record_link(
+    conn: &Connection,
+    older: i64,
+    newer: i64,
+    site: &str,
+    now_ms: i64,
+) -> Result<()> {
+    if older != newer {
+        conn.execute(
+            "INSERT INTO version_links(older, newer, site, seen_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(older, newer) DO UPDATE SET seen_at=?4",
+            params![older, newer, site, now_ms],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn superseded(conn: &Connection) -> Result<Vec<(i64, i64)>> {
+    let mut st = conn.prepare(
+        "SELECT c.gallery_id, c.first_gid, c.gid FROM gallery_chain c JOIN galleries g ON g.id=c.gallery_id
+          WHERE g.missing=0 ORDER BY c.first_gid, c.gid DESC, c.gallery_id",
+    )?;
+    let rows: Vec<(i64, i64, i64)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    // The newest copy of the chain being read: (first, its gid, its gallery).
+    let mut newest: Option<(i64, i64, i64)> = None;
+    for (id, first, gid) in rows {
+        match newest {
+            Some((f, top, keep)) if f == first => {
+                if gid < top {
+                    let queued: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM delete_queue WHERE gallery_id=?1)",
+                        [id],
+                        |r| r.get(0),
+                    )?;
+                    let ignored: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM dupe_ignored WHERE a=?1 AND b=?2)",
+                        [id.min(keep), id.max(keep)],
+                        |r| r.get(0),
+                    )?;
+                    if !queued && !ignored {
+                        out.push((id, keep));
+                    }
+                }
+            }
+            _ => newest = Some((first, gid, id)),
+        }
+    }
+    // Versions known from the sites' pages: each older copy to the newest copy here its
+    // links lead to (older → newer → newer still), skipping copies gone from disk.
+    let links: Vec<(i64, i64)> = {
+        let mut st = conn.prepare(
+            "SELECT v.older, v.newer FROM version_links v JOIN galleries a ON a.id=v.older JOIN galleries b ON b.id=v.newer
+              WHERE a.missing=0 ORDER BY v.seen_at DESC",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let on_disk = |id: i64| -> Result<bool> {
+        Ok(conn
+            .query_row("SELECT missing=0 FROM galleries WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap_or(false))
+    };
+    let mut olders: Vec<i64> = links.iter().map(|l| l.0).collect();
+    olders.dedup();
+    for older in olders {
+        if out.iter().any(|(o, _)| *o == older) {
+            continue;
+        }
+        // Follow the newer links as far as they go; the last copy on disk is the one kept.
+        let (mut at, mut keep, mut steps) = (older, None, 0);
+        while let Some(&(_, next)) = links.iter().find(|(o, n)| *o == at && *n != older) {
+            if on_disk(next)? {
+                keep = Some(next);
+            }
+            at = next;
+            steps += 1;
+            if steps > 20 {
+                break;
+            }
+        }
+        let Some(keep) = keep else { continue };
+        let queued: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM delete_queue WHERE gallery_id=?1)",
+            [older],
+            |r| r.get(0),
+        )?;
+        let ignored: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM dupe_ignored WHERE a=?1 AND b=?2)",
+            [older.min(keep), older.max(keep)],
+            |r| r.get(0),
+        )?;
+        if !queued && !ignored {
+            out.push((older, keep));
+        }
+    }
+    // A copy the user hid is settled: hidden to be kept, not to be deleted.
+    let hidden = crate::internal::hidden(conn)?;
+    out.retain(|(older, keep)| !hidden.contains(older) && !hidden.contains(keep));
+    Ok(out)
+}
+
+/// Linked galleries whose versions have not been checked since `before` (never
+/// checked first): (gallery id, source link). Galleries busy in the lookup are left out,
+/// and so are ones whose last try failed since (removed from the site, say), or, where the
+/// answer isn't kept here (Koakuma's), came back since.
+pub fn due(conn: &Connection, before: i64, limit: usize) -> Result<Vec<(i64, String)>> {
+    let mut st = conn.prepare(&format!(
+        "SELECT g.id, g.source_url FROM galleries g LEFT JOIN gallery_chain c ON c.gallery_id=g.id
+          WHERE g.missing=0 AND g.source_url IS NOT NULL AND (c.checked_at IS NULL OR c.checked_at < ?1)
+            AND NOT EXISTS (SELECT 1 FROM lookup_queue q WHERE q.gallery_id=g.id
+                              AND (q.state IN ('pending', 'identified', 'review') OR (q.state='failed' AND q.updated_at >= ?1)
+                                   OR (c.checked_at IS NULL AND q.state='done' AND q.updated_at >= ?1)))
+          ORDER BY c.checked_at IS NOT NULL, c.checked_at, g.id LIMIT {limit}"
+    ))?;
+    let rows = st.query_map([before], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The gallery number and token in an E-Hentai or ExHentai gallery link
+/// (…/g/<gid>/<token>/), for exports.
+pub fn gallery_ids(url: &str) -> Option<(i64, String)> {
+    if !(url.contains("e-hentai.org/") || url.contains("exhentai.org/")) {
+        return None;
+    }
+    let rest = &url[url.find("/g/")? + 3..];
+    let mut parts = rest.split('/');
+    let gid: i64 = parts.next()?.parse().ok()?;
+    let token = parts.next()?.to_string();
+    (!token.is_empty() && token.bytes().all(|b| b.is_ascii_hexdigit())).then_some((gid, token))
+}
+
+/// What the library knows about a gallery's version chain, for exports:
+/// {"first_gid", "newest_gid", "newest_url", "checked_at"}, or null.
+pub fn export_json(conn: &Connection, gallery_id: i64) -> Result<serde_json::Value> {
+    Ok(conn
+        .query_row("SELECT first_gid, current_gid, current_url, checked_at FROM gallery_chain WHERE gallery_id=?1", [gallery_id], |r| {
+            Ok(serde_json::json!({"first_gid": r.get::<_, i64>(0)?, "newest_gid": r.get::<_, i64>(1)?, "newest_url": r.get::<_, String>(2)?, "checked_at": r.get::<_, i64>(3)?}))
+        })
+        .optional()?
+        .unwrap_or(serde_json::Value::Null))
+}

@@ -1,0 +1,45 @@
+[package]
+name = "pandeh-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "pandeh_core"
+
+[dependencies]
+anyhow.workspace = true
+rusqlite.workspace = true
+blake3.workspace = true
+crossbeam-channel.workspace = true
+zip.workspace = true
+image.workspace = true
+fastrand.workspace = true
+fast_image_resize = "6"
+serde_json.workspace = true
+jxl-oxide = "0.12"
+psd = "0.3"
+zune-jpeg = "0.5"
+zune-core = "0.5"
+trash = "5"
+webp = { version = "0.3", default-features = false }
+sha1_smol = "1"
+# Checking the upscaler programs downloaded.
+sha2 = "0.10"
+# Search patterns between slashes: /pattern/ and artist:/pattern/.
+regex = "1"
+jpeg-decoder = { version = "0.3", default-features = false }
+libwebp-sys = { version = "0.9.6", default-features = false }
+
+# AVIF and HEIC through the codecs Windows installs from the Microsoft Store.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Imaging", "Win32_Storage_FileSystem", "Win32_System_Com"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+zip.workspace = true
+image.workspace = true
+fastrand.workspace = true
+
+[lints]
+workspace = true
