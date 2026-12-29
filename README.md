@@ -2,7 +2,7 @@
 
 # PandEH
 
-An all-in-one gallery manager for downloaded E-Hentai galleries kept on your own drives. It browses, reads, tags and organizes them, finds each one's source page to fill in its tags, takes archive downloads from the browser, and keeps them named and in order. It's built for libraries of tens of thousands of galleries on a network share.
+*Pronounced "Panda"*. An all-in-one gallery manager for downloaded E-Hentai galleries kept on your own drives. It browses, reads, tags and organizes them, finds each one's source page to fill in its tags, takes archive downloads from the browser, and keeps them named and in order. It's built for libraries of tens of thousands of galleries on a network share.
 
 It's a single Windows program, written in Rust with a GPU-drawn interface (egui). Everything it knows lives in a local SQLite index: it doesn't scan your library to show a list, so switching galleries, searching and picking a random one stay instant at any library size.
 
