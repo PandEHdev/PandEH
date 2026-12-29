@@ -793,3 +793,46 @@ fn a_folder_inside_another_is_told_by_the_paths() {
         assert!(!inside(r"P:\Library", r"C:\Library"));
     }
 }
+
+#[test]
+fn an_unfinished_download_is_not_a_gallery() {
+    let (tmp, mut conn) = setup();
+    let inbox = tmp.path().join("inbox");
+    let work = inbox.join("New One.7.images");
+    make_gallery(&work, &[("001.jpg", 10), ("002.jpg", 20)]);
+    // Named alike, but no download of ours.
+    make_gallery(&inbox.join("Holiday.8.images"), &[("001.jpg", 30)]);
+    conn.execute(
+        "INSERT INTO downloads(id, url, name, state, added_at) VALUES (7, 'x', 'New One', 'active', 0)",
+        [],
+    )
+    .unwrap();
+    assert_eq!(run(&mut conn).added, 1);
+    // More pages arrive: nothing to update.
+    fs::write(work.join("003.jpg"), [1u8; 5]).unwrap();
+    let r = run(&mut conn);
+    assert_eq!((r.added, r.updated, r.missing), (0, 0, 0));
+    // One left behind by a finished download is shown, rather than hidden for good.
+    conn.execute("UPDATE downloads SET state='done'", [])
+        .unwrap();
+    assert_eq!(run(&mut conn).added, 1);
+}
+
+#[test]
+fn only_a_finished_download_starts_a_scan() {
+    let base = Path::new("base").join(".hidden");
+    let (outer, inner) = (base.join("lib"), base.join("lib").join(".more"));
+    let own = |p: &Path| scan::only_temporary(&[outer.clone(), inner.clone()], p);
+    let work = outer.join("Unread").join("New.7.images");
+    assert!(own(&work));
+    assert!(own(&work.join("001.jpg")));
+    assert!(own(&work.join("001.jpg.part")));
+    assert!(own(&outer.join("New.7.part")));
+    assert!(own(&outer.join(".pandeh-trash").join("Old")));
+    assert!(!own(&outer.join("New.zip")));
+    assert!(!own(&outer.join("Gallery").join("001.jpg")));
+    assert!(!own(&outer.join("Holiday.images").join("1.jpg")));
+    // A library folder of its own, and somewhere that isn't in one.
+    assert!(!own(&inner.join("Gallery")));
+    assert!(!own(&base.join("elsewhere")));
+}

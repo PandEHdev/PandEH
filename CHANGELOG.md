@@ -3,6 +3,11 @@
 Versions are `MAJOR.MINOR.PATCH`: a minor version for new features, a patch version for
 fixes alone.
 
+## 1.1.1 — Fix
+
+- Fixed: a download made image by image into a library folder started one scan after another
+  while it ran, which made PandEH sluggish, and was listed as a gallery before it was finished.
+
 ## 1.1.0 — Updates, newer versions and sorting
 
 - **Titles sort as on a shelf**: a title without a number comes before the same title with one,

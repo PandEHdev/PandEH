@@ -245,6 +245,34 @@ pub fn is_inside(outer: &str, inner: &str) -> bool {
     norm(outer) == norm(inner) || nested_rel(outer.trim(), inner.trim()).is_some()
 }
 
+/// The download whose pictures are collected in a folder of this name
+/// ("Title.<its number>.images").
+fn download_folder(name: &str) -> Option<i64> {
+    let (title, id) = name.strip_suffix(".images")?.rsplit_once('.')?;
+    (!title.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| id.parse().ok())
+        .flatten()
+}
+
+/// Whether a change at `path` is only PandEH's own work in a library folder, which no scan
+/// would show: a download that isn't finished (it writes every few seconds), a file being
+/// written under a temporary name, or the trash. What comes out of it is another path.
+pub fn only_temporary(roots: &[PathBuf], path: &Path) -> bool {
+    let mut inside = roots
+        .iter()
+        .filter_map(|r| path.strip_prefix(r).ok())
+        .peekable();
+    inside.peek().is_some()
+        && inside.all(|rel| {
+            let unfinished = rel.extension().is_some_and(|e| e == "part");
+            unfinished
+                || rel.components().any(|c| {
+                    let name = c.as_os_str().to_string_lossy();
+                    name.starts_with('.') || download_folder(&name).is_some()
+                })
+        })
+}
+
 /// Absolute path of a root-relative, '/'-separated path.
 pub fn abs_path(root: &Path, rel: &str) -> PathBuf {
     let mut p = root.to_path_buf();
@@ -283,6 +311,8 @@ struct WorkerCtx {
     trust_listing: bool,
     /// Sub-folders that are library roots themselves: they are scanned as their own root, not as part of this one.
     nested_roots: Arc<HashSet<String>>,
+    /// Downloads not finished: the folder one collects its pictures in is not a gallery yet.
+    unfinished: Arc<HashSet<i64>>,
     jobs_tx: chan::Sender<Job>,
     jobs_rx: chan::Receiver<Job>,
     out: chan::Sender<Msg>,
@@ -370,6 +400,9 @@ fn list_dir(ctx: &WorkerCtx, rel: &str, mtime: i64) -> Result<DirListing> {
                 continue;
             }
             l.subdir_count += 1;
+            if download_folder(&name).is_some_and(|id| ctx.unfinished.contains(&id)) {
+                continue;
+            }
             let md = if ctx.trust_listing {
                 entry.metadata()?
             } else {
@@ -731,6 +764,7 @@ pub fn repacked(conn: &Connection, id: i64, root: &Path, rel: &str) -> Result<()
         force: true,
         trust_listing: crate::platform::is_network_path(root),
         nested_roots: Default::default(),
+        unfinished: Default::default(),
         jobs_tx,
         jobs_rx,
         out,
@@ -846,6 +880,11 @@ fn scan_inner(
                 .filter_map(|o| nested_rel(&root.path, &o.path))
                 .collect::<HashSet<String>>(),
         );
+        let unfinished: Arc<HashSet<i64>> = Arc::new(
+            conn.prepare("SELECT id FROM downloads WHERE state<>'done'")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?,
+        );
         let known = Arc::new(load_known(conn, root.id)?);
         started_at.extend(
             known
@@ -872,6 +911,7 @@ fn scan_inner(
                     force: opts.force,
                     trust_listing,
                     nested_roots: nested_roots.clone(),
+                    unfinished: unfinished.clone(),
                     jobs_tx: jobs_tx.clone(),
                     jobs_rx: jobs_rx.clone(),
                     out: out_tx.clone(),

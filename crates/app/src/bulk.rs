@@ -305,8 +305,18 @@ impl App {
         self.bulk.watcher = None;
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
+        let roots: Vec<std::path::PathBuf> =
+            self.roots.values().map(|r| (&r.path).into()).collect();
         let handler = move |res: notify::Result<notify::Event>| {
-            if res.is_ok_and(|e| !e.kind.is_access()) {
+            // A download saving its pages would otherwise start one scan after another.
+            // (An event without a path says that some were missed.)
+            let own = |e: &notify::Event| {
+                !e.paths.is_empty()
+                    && e.paths
+                        .iter()
+                        .all(|p| pandeh_core::scan::only_temporary(&roots, p))
+            };
+            if res.is_ok_and(|e| !e.kind.is_access() && !own(&e)) {
                 let _ = tx.send(());
                 ctx.request_repaint_after(Duration::from_secs(3));
             }
