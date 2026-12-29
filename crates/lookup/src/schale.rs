@@ -269,6 +269,7 @@ pub fn metadata(g: &Value, included: &[Value]) -> Option<Metadata> {
                 .map(|p| (p, String::new())),
         });
     Some(Metadata {
+        posted: None,
         id,
         title: a["title"].as_str().unwrap_or("").trim().to_string(),
         title_jpn: a["subtitle"].as_str().unwrap_or("").trim().to_string(),

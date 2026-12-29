@@ -341,9 +341,27 @@ pub fn civil(days: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + (m <= 2) as i64, m, d)
 }
 
+/// The other way round: days since 1970-01-01 of a calendar date.
+pub fn days(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - (m <= 2) as i64;
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dates_go_both_ways() {
+        for n in [-800, 0, 59, 60, 11_016, 11_017, 20_000, 20_814] {
+            let (y, m, d) = civil(n);
+            assert_eq!(days(y, m, d), n);
+        }
+        assert_eq!(days(2000, 3, 1), 11_017);
+    }
 
     #[test]
     fn a_crash_is_noticed_only_in_the_last_session() {

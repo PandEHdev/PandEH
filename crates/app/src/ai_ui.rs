@@ -6,6 +6,7 @@
 //! above a confidence), and every accepted one is in Tools → Undo like a decision made by
 //! hand.
 
+use crate::widgets::count;
 use crate::App;
 use eframe::egui::{self, Color32};
 use pandeh_core::rusqlite::Connection;
@@ -1912,14 +1913,14 @@ fn picked_details(
     ));
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        if ui.add_enabled(!waiting.is_empty(), egui::Button::new(format!("Accept {}", waiting.len()))).on_hover_text("Enter. Each as you would by hand; Tools → Undo takes each back").clicked() {
+        if ui.add_enabled(!waiting.is_empty(), egui::Button::new(format!("Accept{}", count(waiting.len())))).on_hover_text("Enter. Each as you would by hand; Tools → Undo takes each back").clicked() {
             *act = Some((waiting.clone(), true));
         }
-        if ui.add_enabled(!waiting.is_empty(), egui::Button::new(format!("Dismiss {}", waiting.len()))).on_hover_text("Delete. Leaves them for you").clicked() {
+        if ui.add_enabled(!waiting.is_empty(), egui::Button::new(format!("Dismiss{}", count(waiting.len())))).on_hover_text("Delete. Leaves them for you").clicked() {
             *act = Some((waiting.clone(), false));
         }
         let redo: Vec<i64> = these.iter().filter(|s| s.state != "accepted").map(|s| s.gallery_id).collect();
-        if ui.add_enabled(!redo.is_empty(), egui::Button::new(format!("Ask again ({})", redo.len()))).on_hover_text("Forgets these suggestions (not accepted ones) and asks the model about them again now").clicked() {
+        if ui.add_enabled(!redo.is_empty(), egui::Button::new(format!("Ask again{}", count(redo.len())))).on_hover_text("Forgets these suggestions (not accepted ones) and asks the model about them again now").clicked() {
             *again = Some(Again::These(redo));
         }
     });
@@ -2539,7 +2540,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
             ui.add(egui::Slider::new(&mut app.ai.threshold, 0.5..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
             let sure: Vec<Suggestion> = rows.iter().map(|r| &r.s).filter(|s| s.state == "new" && s.confidence >= app.ai.threshold as f64 - 1e-9).cloned().collect();
             if ui
-                .add_enabled(!sure.is_empty(), egui::Button::new(format!("Accept {}", sure.len())))
+                .add_enabled(!sure.is_empty(), egui::Button::new(format!("Accept{}", count(sure.len()))))
                 .on_hover_text("Those shown at that confidence or more, each as if you had decided it by hand. Tools → Undo takes each back")
                 .clicked()
             {
@@ -2603,12 +2604,12 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                     let these: Vec<Suggestion> =
                         if app.ai.picked.contains(&gid) { rows.iter().filter(|r| app.ai.picked.contains(&r.s.gallery_id)).map(|r| r.s.clone()).collect() } else { vec![s.clone()] };
                     let waiting: Vec<Suggestion> = these.iter().filter(|s| s.state == "new").cloned().collect();
-                    let n = |k: usize| if k > 1 { format!(" ({k})") } else { String::new() };
-                    if ui.add_enabled(!waiting.is_empty(), egui::Button::new(format!("Accept{}", n(waiting.len())))).clicked() {
+                    let n = count;
+                    if ui.add_enabled(!waiting.is_empty(), egui::Button::new(format!("Accept{}", n(waiting.len())))).on_hover_text("Enter. As you would by hand; Tools → Undo takes it back").clicked() {
                         act = Some((waiting.clone(), true));
                         ui.close();
                     }
-                    if ui.add_enabled(!waiting.is_empty(), egui::Button::new(format!("Dismiss{}", n(waiting.len())))).clicked() {
+                    if ui.add_enabled(!waiting.is_empty(), egui::Button::new(format!("Dismiss{}", n(waiting.len())))).on_hover_text("Delete. Leaves it waiting for review, for you to decide").clicked() {
                         act = Some((waiting.clone(), false));
                         ui.close();
                     }

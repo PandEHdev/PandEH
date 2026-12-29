@@ -51,6 +51,10 @@ enum Act {
     Show,
 }
 
+/// Said in place of the list, and beside it.
+const NOTHING: &str =
+    "Nothing to check: every linked gallery's edition agrees with its link's (or isn't known).";
+
 fn says(e: &[&str]) -> String {
     if e.is_empty() {
         "original".into()
@@ -283,10 +287,10 @@ pub fn view(app: &mut App, ui: &mut egui::Ui, top: impl FnOnce(&mut App, &mut eg
                 ui.label(egui::RichText::new(format!("{} picked", picked.len())).strong());
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button(format!("Search again ({})", picked.len())).on_hover_text("Enter. Takes each one's link off and searches for it again on that site").clicked() {
+                    if ui.button(format!("Search again ({})", picked.len())).on_hover_text("Enter. Takes each one's link off and searches for it again on that site. Tools → Undo takes it back").clicked() {
                         act = Some((picked.clone(), Act::SearchAgain));
                     }
-                    if ui.button(format!("Right as they are ({})", picked.len())).on_hover_text("Keeps their links; they aren't listed here again").clicked() {
+                    if ui.button(format!("Right as they are ({})", picked.len())).on_hover_text("Keeps their links; they aren't listed here again. Tools → Undo takes it back").clicked() {
                         act = Some((picked.clone(), Act::RightAsItIs));
                     }
                 });
@@ -295,7 +299,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui, top: impl FnOnce(&mut App, &mut eg
                 return;
             }
             let Some(o) = list.iter().find(|o| Some(o.gallery_id) == app.lookup.editions.selected).cloned() else {
-                ui.weak(if list.is_empty() { "Nothing to check: every linked gallery's edition agrees with its link's (or isn't known)." } else { "Pick one to see it here." });
+                ui.weak(if list.is_empty() { NOTHING } else { "Pick one to see it here." });
                 return;
             };
             let name = title(app, o.gallery_id, &o.folder_name);
@@ -381,7 +385,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui, top: impl FnOnce(&mut App, &mut eg
         let (places, _) = app.list_header(ui, "lookup-editions", &cols);
         if list.is_empty() {
             ui.add_space(8.0);
-            ui.weak("Nothing to check.");
+            ui.weak(NOTHING);
             return;
         }
         let text = ui.visuals().text_color();
@@ -443,12 +447,12 @@ pub fn view(app: &mut App, ui: &mut egui::Ui, top: impl FnOnce(&mut App, &mut eg
                 }
                 let these: Vec<i64> = if ed.picked.contains(&gid) { ids.iter().copied().filter(|g| ed.picked.contains(g)).collect() } else { vec![gid] };
                 resp.context_menu(|ui| {
-                    let n = if these.len() > 1 { format!(" ({})", these.len()) } else { String::new() };
-                    if ui.button(format!("Search again{n}")).clicked() {
+                    let n = crate::widgets::count(these.len());
+                    if ui.button(format!("Search again{n}")).on_hover_text("Enter. Takes the link off and searches for it again on that site. Tools → Undo takes it back").clicked() {
                         act = Some((these.clone(), Act::SearchAgain));
                         ui.close();
                     }
-                    if ui.button(format!("Right as it is{n}")).clicked() {
+                    if ui.button(format!("{}{n}", if these.len() > 1 { "Right as they are" } else { "Right as it is" })).on_hover_text("Keeps the link; not listed here again. Tools → Undo takes it back").clicked() {
                         act = Some((these.clone(), Act::RightAsItIs));
                         ui.close();
                     }

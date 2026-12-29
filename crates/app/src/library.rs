@@ -130,6 +130,7 @@ pub fn top_bar(app: &mut App, ui: &mut egui::Ui) {
             if ui.button("Help").on_hover_text(keys(app, "How everything works, with contents and search".into(), crate::keys::Action::Help)).clicked() {
                 app.help_here();
             }
+            crate::updates::button(app, ui);
             // Progress and messages are in the status bar along the bottom.
             if app.scan.is_some() {
                 crate::widgets::spinner(ui);
@@ -731,7 +732,6 @@ pub fn roots_dialog(app: &mut App, ctx: &egui::Context) {
     let mut open = true;
     egui::Window::new("Library folders")
         .open(&mut open)
-        .collapsible(false)
         .resizable(true)
         .default_width(620.0)
         .show(ctx, |ui| roots_body(app, ui));
@@ -791,7 +791,7 @@ pub fn roots_body(app: &mut App, ui: &mut egui::Ui) {
                 }
                 if app.roots_dialog.confirm_remove == Some(r.id) {
                     ui.horizontal(|ui| {
-                        if ui.button("Really remove").on_hover_text("Forgets this folder's galleries, tags and progress. Files are not touched.").clicked() {
+                        if ui.button(egui::RichText::new("Really remove").color(egui::Color32::from_rgb(240, 120, 100))).on_hover_text("Forgets this folder's galleries, tags and progress. Files are not touched.").clicked() {
                             remove = Some(r.id);
                         }
                         if ui.button("Cancel").clicked() {

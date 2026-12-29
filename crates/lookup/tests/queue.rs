@@ -1437,6 +1437,21 @@ fn a_newer_version_downloaded_marks_the_copy_it_replaces_for_deletion() {
         pandeh_lookup::companion::mark_replaced(&conn, ids[3], "", 7).unwrap(),
         [folder(ids[2])]
     );
+    // One with updates off stays, and what is yours on it stays too.
+    conn.execute("DELETE FROM delete_queue WHERE gallery_id=?1", [ids[2]])
+        .unwrap();
+    pandeh_core::chain::set_updates(&conn, ids[2], false).unwrap();
+    assert!(
+        pandeh_lookup::companion::mark_replaced(&conn, ids[3], "", 7)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(queued(), [ids[0]]);
+    pandeh_core::chain::set_updates(&conn, ids[2], true).unwrap();
+    assert_eq!(
+        pandeh_lookup::companion::mark_replaced(&conn, ids[3], "", 7).unwrap(),
+        [folder(ids[2])]
+    );
     // The newest is never marked for an older one.
     assert!(
         pandeh_lookup::companion::mark_replaced(&conn, ids[2], "", 8)
@@ -5322,6 +5337,94 @@ fn the_newest_version_asked_for_replaces_the_copy_it_was_asked_from() {
         )
         .unwrap();
     assert_eq!(left, 0);
+}
+
+#[test]
+fn the_newest_version_asked_for_from_several_copies_replaces_them_all() {
+    use pandeh_lookup::companion;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("index.db");
+    let conn = db::open(&path).unwrap();
+    let ids = library(&conn, 6);
+    let url = |n: i64| format!("https://exhentai.org/g/{n}/abc{n}/");
+    let chained = |id: i64, gid: i64, first: i64, newest: i64| {
+        db::add_source(&conn, id, &url(gid), EX_SITE).unwrap();
+        pandeh_core::chain::record(&conn, id, gid, first, newest, &url(newest), 1).unwrap();
+    };
+    // Compared: version 3, the newest here; one linked to another gallery altogether; one
+    // linked to nothing, whose updates are off; one gone from disk. Another is not among them.
+    chained(ids[0], 3, 1, 5);
+    chained(ids[1], 200, 200, 300);
+    pandeh_core::chain::set_updates(&conn, ids[2], false).unwrap();
+    conn.execute("UPDATE galleries SET missing=1 WHERE id=?1", [ids[3]])
+        .unwrap();
+    for (i, stars) in [(1, 2.0), (2, 4.0), (3, 3.0)] {
+        tags::set_rating(&conn, ids[i], stars).unwrap();
+    }
+    tags::add(&conn, ids[3], "", "reread", tags::SOURCE_USER).unwrap();
+    let newer =
+        |newest, older: &[i64]| pandeh_core::chain::newer_than_all(&conn, newest, older).unwrap();
+    assert_eq!(newer(ids[0], &ids[1..4]), Some(url(5)));
+    // Not another gallery's newest, unless the newest copy is linked to none.
+    chained(ids[4], 50, 50, 50);
+    assert_eq!(newer(ids[4], &[ids[1]]), None);
+    assert_eq!(newer(ids[2], &[ids[1]]), Some(url(300)));
+
+    let now = pandeh_core::now_ms();
+    companion::want_newer_for(&conn, &ids[..4], &url(5), now).unwrap();
+    let (port, key) = (free_port(), companion::new_key());
+    let _server = companion::serve(path.clone(), port, key.clone(), |_| {}, |_, _| {}).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let post = |p: &str, body: serde_json::Value| -> serde_json::Value {
+        serde_json::from_str(&http(port, "POST", p, &key, &body.to_string()).1).unwrap()
+    };
+    // Its page is opened, and a newer one still was uploaded: all of them are for that one.
+    assert_eq!(
+        post("/api/status", serde_json::json!({"url": url(5)}))["download"],
+        true
+    );
+    post(
+        "/api/newest",
+        serde_json::json!({"url": url(5), "newest": url(6)}),
+    );
+    assert_eq!(
+        post("/api/status", serde_json::json!({"url": url(6)}))["download"],
+        true
+    );
+    // Asked for from one of them after that: it is still for all.
+    companion::want_newer(&conn, ids[0], &url(6), now).unwrap();
+    db::add_source(&conn, ids[5], &url(6), EX_SITE).unwrap();
+    assert_eq!(
+        companion::mark_replaced(&conn, ids[5], "", 5)
+            .unwrap()
+            .len(),
+        3
+    );
+    let mut queued: Vec<i64> = pandeh_core::trash::queued(&conn)
+        .unwrap()
+        .iter()
+        .map(|q| q.gallery_id)
+        .collect();
+    queued.sort_unstable();
+    assert_eq!(queued, ids[..3]);
+    // The nearest's rating of those that have one; the one gone from disk is forgotten, what
+    // was yours on it kept.
+    let count = |sql: &str, id: i64| -> f64 { conn.query_row(sql, [id], |r| r.get(0)).unwrap() };
+    assert_eq!(
+        count("SELECT rating FROM galleries WHERE id=?1", ids[5]),
+        2.0
+    );
+    assert!(tags::for_gallery(&conn, ids[5])
+        .unwrap()
+        .iter()
+        .any(|t| t.name == "reread"));
+    assert_eq!(
+        count(
+            "SELECT CAST(COUNT(*) AS REAL) FROM galleries WHERE id=?1",
+            ids[3]
+        ),
+        0.0
+    );
 }
 
 #[test]

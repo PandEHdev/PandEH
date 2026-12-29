@@ -143,6 +143,87 @@ pub fn find(conn: &Connection, only: Option<&[i64]>) -> Result<Vec<Version>> {
     Ok(out)
 }
 
+/// Each older copy paired with the newest copy of its work here, rather than with the next one
+/// up: `find`'s pairs v1 → v2 → v3 become v1 → v3 and v2 → v3, so that all the copies a newest
+/// one replaces can be settled together. One pair for each older copy, and the pairs of one
+/// newest copy stand together, fewest pages first.
+///
+/// A copy is only paired further up when that one still holds (nearly) all of its pages. One
+/// said not to be a version of the newest is left out. And a copy with the same title but for
+/// its chapters ("Title Ch. 1-2" in "Title Ch. 1-8") is an older version however many pages
+/// were added since, not a chapter in a compilation.
+pub fn to_newest(conn: &Connection, pairs: Vec<Version>) -> Result<Vec<Version>> {
+    let mut titles: HashMap<i64, String> = HashMap::new();
+    for id in pairs.iter().flat_map(|v| [v.older, v.newer]) {
+        if let std::collections::hash_map::Entry::Vacant(e) = titles.entry(id) {
+            let title: Option<String> = conn
+                .prepare_cached("SELECT display_title FROM galleries WHERE id=?1")?
+                .query_row([id], |r| r.get(0))
+                .optional()?;
+            e.insert(title.unwrap_or_default());
+        }
+    }
+    // The next copy up of each: the smallest that holds it (the first of two as big).
+    let mut next: HashMap<i64, Version> = HashMap::new();
+    for mut v in pairs {
+        v.contained &= !crate::natsort::same_series(&titles[&v.older], &titles[&v.newer]);
+        match next.get(&v.older) {
+            Some(n) if (n.newer_pages, n.newer) <= (v.newer_pages, v.newer) => {}
+            _ => {
+                next.insert(v.older, v);
+            }
+        }
+    }
+    let mut keys: HashMap<i64, HashSet<u64>> = HashMap::new();
+    let mut out = Vec::new();
+    for direct in next.values() {
+        let mut v = direct.clone();
+        // Every page of each copy is in the next: then they are in the last one too.
+        let mut whole = v.shared == v.older_pages;
+        // Up through newer versions only: what holds a chapter isn't a version of it. Each has
+        // more pages than the one before, so this ends.
+        let mut at = v.newer;
+        while let Some(up) = next.get(&at).filter(|u| !u.contained) {
+            at = up.newer;
+            whole &= up.shared == up.older_pages;
+            let shared = if whole {
+                v.older_pages
+            } else {
+                for id in [v.older, at] {
+                    if let std::collections::hash_map::Entry::Vacant(e) = keys.entry(id) {
+                        e.insert(page_keys(conn, id)?);
+                    }
+                }
+                keys[&v.older].intersection(&keys[&at]).count()
+            };
+            if (shared as f64) < SHARED * v.older_pages as f64 {
+                continue;
+            }
+            v.newer = at;
+            v.shared = shared;
+            v.newer_pages = up.newer_pages;
+        }
+        let ignored: bool = conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM dupe_ignored WHERE a=?1 AND b=?2)")?
+            .query_row([v.older.min(v.newer), v.older.max(v.newer)], |r| r.get(0))?;
+        if !ignored {
+            out.push(v);
+        }
+    }
+    out.sort_by_key(|v| (v.newer, v.contained, v.older_pages, v.older));
+    Ok(out)
+}
+
+/// A gallery's pages as `find` compares them.
+fn page_keys(conn: &Connection, id: i64) -> Result<HashSet<u64>> {
+    let mut st =
+        conn.prepare_cached("SELECT filename, size_bytes FROM pages WHERE gallery_id=?1")?;
+    let rows = st.query_map([id], |r| {
+        Ok(page_key(&r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// What carrying over did.
 #[derive(Debug, Default, PartialEq)]
 pub struct Carried {
@@ -222,11 +303,17 @@ pub fn carry_over(conn: &Connection, older: i64, newer: i64) -> Result<Carried> 
         )?;
     }
     // PandEH's own markers (internal:) describe that copy (how it was downloaded, matched or
-    // reviewed), not what you gave it: they stay with it.
-    for t in tags::for_gallery(conn, older)?
-        .into_iter()
-        .filter(|t| t.namespace != crate::internal::NAMESPACE)
-    {
+    // reviewed), not what you gave it: they stay with it. Except how to get its updates, which
+    // you chose for the gallery, whichever version of it is here.
+    let ways = [
+        crate::internal::UPDATE_BY_ARCHIVE,
+        crate::internal::UPDATE_BY_IMAGES,
+    ];
+    let has_way =
+        crate::internal::has(conn, newer, ways[0])? || crate::internal::has(conn, newer, ways[1])?;
+    for t in tags::for_gallery(conn, older)?.into_iter().filter(|t| {
+        t.namespace != crate::internal::NAMESPACE || !has_way && ways.contains(&t.name.as_str())
+    }) {
         let before: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM gallery_tags WHERE gallery_id=?1 AND tag_id=?2",

@@ -814,7 +814,86 @@ fn a_gallery_downloads_image_by_image_and_stops_at_70_percent_of_the_image_limit
     let q = db::get_setting(&conn, "image_quota").unwrap();
     assert!(q.ends_with(",1"), "{q}");
     drop(mgr);
+    closed_in_the_middle_a_big_image_download_carries_on_where_it_was();
     signed_out_an_image_download_stops_at_the_sites_limit_picture();
+}
+
+/// Run after the signed-in case (the two share process-wide test settings).
+fn closed_in_the_middle_a_big_image_download_carries_on_where_it_was() {
+    const PAGES: usize = 700;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("index.db");
+    let conn = db::open(&path).unwrap();
+    let dir = tmp.path().join("downloads");
+    let srv = server(Duration::ZERO);
+    {
+        let mut files = srv.files.lock().unwrap();
+        let mut list =
+            format!("<p class=\"gpc\">Showing 1 - {PAGES} of {PAGES} images</p><div id=\"gdt\">");
+        for n in 1..=PAGES {
+            let page = format!("https://e-hentai.org/s/c1b2c3{n:04}/9-{n}");
+            list.push_str(&format!("<a href=\"{page}\"><div><div title=\"Page {n}: {n:03}.jpg\" style=\"x\"></div></div></a>"));
+            let img = format!("https://h.hath.network/k/{n}.jpg");
+            files.push((
+                page,
+                format!("<img id=\"img\" src=\"{img}\">").into_bytes(),
+                200,
+            ));
+            files.push((img, picture(n as u8), 200));
+        }
+        list.push_str("</div>");
+        files.push((
+            "https://e-hentai.org/g/9/abc9/".into(),
+            list.into_bytes(),
+            200,
+        ));
+        files.push(("https://e-hentai.org/home.php".into(), b"<p>You are currently at <strong>0</strong> towards your account limit of <strong>50,000</strong>.</p>".to_vec(), 200));
+    }
+    let start = || {
+        let settings = Settings {
+            dir: dir.clone(),
+            at_once: 1,
+            cbz: false,
+            ..Settings::default()
+        };
+        Manager::start(path.clone(), srv.clone(), settings, true, |_| {}).unwrap()
+    };
+    let link = "https://e-hentai.org/g/9/abc9/";
+    let id = download::add_images(&conn, link, "Nine", "", "", false).unwrap();
+    let work = dir.join(format!("Nine.{id}.images"));
+    // Most of it is in from before, and one page was cut short by a power cut.
+    std::fs::create_dir_all(&work).unwrap();
+    for n in 1..=650usize {
+        std::fs::write(work.join(format!("{n:04}-{n:03}.jpg")), picture(n as u8)).unwrap();
+    }
+    std::fs::write(work.join("0651-651.jpg.part"), b"half").unwrap();
+    let fetched = || {
+        let r = srv.ranges.lock().unwrap();
+        r.iter().filter(|r| r.0.contains("/k/")).count()
+    };
+    let state = || {
+        let rows = download::list(&conn).unwrap();
+        let row = rows.into_iter().find(|r| r.id == id).unwrap();
+        assert_ne!(row.state, "failed", "{}", row.error);
+        row.state
+    };
+    // Closed after a few more pages, then started again.
+    let mgr = start();
+    mgr.wake();
+    wait_for("some pages", || state() != "done" && fetched() >= 5);
+    drop(mgr);
+    assert_eq!(state(), "active");
+    let before = fetched();
+    assert!(before < 50, "{before}");
+    let mgr = start();
+    wait_for("the rest", || state() == "done");
+    // Each page once, but for one being fetched as it closed.
+    assert!((50..=51).contains(&fetched()), "{}", fetched());
+    let dest = download::list(&conn).unwrap()[0].dest.clone();
+    let zip = zip::ZipArchive::new(std::fs::File::open(dest).unwrap()).unwrap();
+    assert_eq!(zip.len(), PAGES);
+    assert!(!work.exists());
+    drop(mgr);
 }
 
 /// Run after the signed-in case (the two share process-wide test settings).

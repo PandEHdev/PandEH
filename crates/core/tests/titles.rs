@@ -262,3 +262,41 @@ fn a_title_typed_as_a_whole_name_is_read_as_one() {
         "Garden Walk (Part 2)"
     );
 }
+
+#[test]
+fn the_library_puts_a_title_before_the_same_one_with_a_number() {
+    let conn = db::open_in_memory().unwrap();
+    let root = db::add_root(&conn, "lib", "x", db::RootRole::Library).unwrap();
+    for (id, title) in [
+        (1, "Harbor Ch. 10"),
+        (2, "Harbor Ch. 2-4 | The Harbor Ch. 2-4"),
+        (3, "Harbor | The Harbor"),
+        (4, "harbor ch. 5-7"),
+    ] {
+        conn.execute(
+            "INSERT INTO galleries(id, root_id, path, folder_name, display_title, fingerprint, page_count, size_bytes, mtime, added_at) VALUES (?1, ?2, ?3, ?3, ?4, ?3, 1, 0, 0, ?1)",
+            pandeh_core::rusqlite::params![id, root, format!("[Artist] {title} [English]"), title],
+        )
+        .unwrap();
+    }
+    for sort in [SortKey::Title, SortKey::Folder, SortKey::Artist] {
+        for desc in [false, true] {
+            let spec = ListSpec {
+                sort,
+                desc,
+                ..Default::default()
+            };
+            let mut want = vec![3, 2, 4, 1];
+            if desc {
+                want.reverse();
+            }
+            assert_eq!(
+                pandeh_core::query::list_ids(&conn, &spec).unwrap(),
+                want,
+                "{sort:?} {desc}"
+            );
+            let rows = list_rows(&conn, &spec, TitleParts::NONE).unwrap();
+            assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), want);
+        }
+    }
+}

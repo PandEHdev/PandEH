@@ -38,6 +38,84 @@ pub fn temp_beside(path: &Path) -> std::path::PathBuf {
     path.with_file_name(format!(".pandeh-{}.tmp", &id[..16]))
 }
 
+/// Give a file or a folder this modified time.
+pub fn set_modified(path: &Path, at: std::time::SystemTime) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Only its attributes; and a folder can be opened only when asked for as one.
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?
+    };
+    #[cfg(not(windows))]
+    let file = std::fs::File::open(path)?;
+    file.set_modified(at)
+}
+
+/// Whether this error says the drive or the network went away, rather than something about
+/// the file: worth trying again once it is back.
+pub fn went_away(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    // Windows' own codes for a share that stopped answering (net use's "error 53", 59, 64 …).
+    #[cfg(windows)]
+    if let Some(
+        21 | 51 | 53 | 54 | 55 | 58 | 59 | 64 | 67 | 121 | 240 | 1167 | 1203 | 1222 | 1225 | 1231
+        | 1232 | 1233 | 1235 | 1236,
+    ) = e.raw_os_error()
+    {
+        return true;
+    }
+    matches!(
+        e.kind(),
+        ConnectionReset
+            | ConnectionAborted
+            | ConnectionRefused
+            | NotConnected
+            | BrokenPipe
+            | TimedOut
+            | HostUnreachable
+            | NetworkUnreachable
+            | NetworkDown
+            | StaleNetworkFileHandle
+    )
+}
+
+/// Keeps the computer from going to sleep by itself while this is held (on the thread that
+/// made it), for work that takes hours. Sleep or hibernation someone asks for still happens.
+pub struct Awake(std::marker::PhantomData<*const ()>);
+
+pub fn keep_awake() -> Awake {
+    awake(true);
+    Awake(std::marker::PhantomData)
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        awake(false);
+    }
+}
+
+#[cfg(windows)]
+fn awake(on: bool) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetThreadExecutionState(flags: u32) -> u32;
+    }
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const ES_SYSTEM_REQUIRED: u32 = 1;
+    // SAFETY: takes flags only, and changes nothing but this thread's own request.
+    unsafe {
+        SetThreadExecutionState(ES_CONTINUOUS | if on { ES_SYSTEM_REQUIRED } else { 0 });
+    }
+}
+
+#[cfg(not(windows))]
+fn awake(_on: bool) {}
+
 /// Whether `path` is on a network share.
 ///
 /// The scanner needs this because of an NTFS quirk: a directory listing on a

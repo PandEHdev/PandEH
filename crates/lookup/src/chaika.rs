@@ -73,6 +73,7 @@ pub fn metadata(x: &Value) -> Option<Metadata> {
     let link = s("link");
     let origin = (!link.is_empty() && !link.contains("chaika.moe")).then_some(link);
     Some(Metadata {
+        posted: None,
         id,
         title: s("title"),
         title_jpn: s("title_jpn"),

@@ -10,6 +10,8 @@ use pandeh_core::tags::{self, Suggestion};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+const RED: Color32 = Color32::from_rgb(240, 120, 100);
+
 /// The bulk rename window's contents: the galleries, where names come from, and the preview.
 pub struct RenamePlan {
     pub source: pandeh_core::rename::NameSource,
@@ -383,26 +385,33 @@ pub fn collections_section(app: &mut App, ui: &mut egui::Ui) {
             {
                 view = Some(Some(c.id));
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if app.bulk.confirm_delete == Some(c.id) {
+            if app.bulk.confirm_delete != Some(c.id) {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .small_button("Delete?")
-                        .on_hover_text(
-                            "Deletes the collection, not its galleries. Click to confirm.",
-                        )
+                        .small_button("✖")
+                        .on_hover_text("Delete this collection")
                         .clicked()
                     {
-                        delete = Some(c.id);
+                        app.bulk.confirm_delete = Some(c.id);
                     }
-                } else if ui
-                    .small_button("✖")
-                    .on_hover_text("Delete this collection")
+                });
+            }
+        });
+        // Under the name: beside it, the panel is too narrow for both.
+        if app.bulk.confirm_delete == Some(c.id) {
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button(egui::RichText::new("Really delete").color(RED))
+                    .on_hover_text("Deletes the collection, not its galleries")
                     .clicked()
                 {
-                    app.bulk.confirm_delete = Some(c.id);
+                    delete = Some(c.id);
+                }
+                if ui.small_button("Cancel").clicked() {
+                    app.bulk.confirm_delete = None;
                 }
             });
-        });
+        }
     }
     // No button beside the box: anything wider than the panel would make it grow every frame.
     let edit = ui.add(
@@ -682,6 +691,8 @@ pub fn bulk_panel(app: &mut App, ui: &mut egui::Ui) {
     let mut clear = false;
     let mut open_rename = false;
     let mut set_read: Option<bool> = None;
+    let mut updates: Option<(Vec<i64>, bool)> = None;
+    let mut update_way = None;
     let mut hide = false;
     use crate::keys::Action;
     let keys = &app.bindings;
@@ -736,6 +747,16 @@ pub fn bulk_panel(app: &mut App, ui: &mut egui::Ui) {
             let all_hidden = app.multi.iter().all(|id| app.tools.hidden_ids.contains(id));
             let resp = ui.button(if all_hidden { "Unhide" } else { "Hide" }).on_hover_text("Hidden galleries are left out of the library and the Dupe Checker, and passed over while reading. Nothing is moved or deleted; View → Show hidden galleries shows them greyed out");
             hide = crate::keys::KeyTip::key_tip(resp, &app.bindings, crate::keys::Action::HideGallery).clicked();
+            let picked: Vec<i64> = app.multi.iter().copied().collect();
+            let (label, on) = app.updates_label(&picked);
+            if ui.button(label).on_hover_text(crate::tools::UPDATES_TIP).clicked() {
+                updates = Some((picked.clone(), on));
+            }
+            if !on {
+                let menu = ui.menu_button("How to update", |ui| app.update_way_menu(ui, &picked));
+                menu.response.on_hover_text(crate::tools::UPDATE_WAY_TIP);
+                update_way = menu.inner.flatten().map(|way| (picked, way));
+            }
         });
         ui.separator();
         if ui.button("Rename on disk").on_hover_text("Rename the selected galleries' folders and archives, with a preview first").clicked() {
@@ -746,6 +767,12 @@ pub fn bulk_panel(app: &mut App, ui: &mut egui::Ui) {
     });
     if hide {
         app.toggle_hidden(&ctx);
+    }
+    if let Some((ids, on)) = updates {
+        app.set_updates(&ctx, ids, on);
+    }
+    if let Some((ids, way)) = update_way {
+        app.set_update_way(&ctx, ids, way);
     }
     if fav {
         app.favorite_targets(&ctx);
@@ -802,7 +829,7 @@ pub fn rename_window(app: &mut App, ctx: &egui::Context) {
     let mut undo = None;
     let mut source_changed = None;
     let mut want_help = false;
-    egui::Window::new("Rename on disk").open(&mut open).default_size([720.0, 460.0]).collapsible(false).show(ctx, |ui| {
+    egui::Window::new("Rename on disk").open(&mut open).default_size([720.0, 460.0]).show(ctx, |ui| {
         let Some(plan) = app.bulk.rename_plan.as_ref() else { return };
         ui.horizontal(|ui| {
             ui.label("New names from:");
@@ -1073,13 +1100,16 @@ pub fn tag_manager(app: &mut App, ctx: &egui::Context) {
                                 let at = egui::Rect::from_min_max(egui::pos2(rect.max.x - BUTTONS_W, rect.min.y), rect.max);
                                 let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(at.shrink2(egui::vec2(4.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
                                 if app.bulk.confirm_tag_delete == Some(*id) {
-                                    if buttons.small_button(egui::RichText::new("Really delete").color(Color32::from_rgb(240, 120, 100))).clicked() {
+                                    if buttons.small_button("Cancel").clicked() {
+                                        app.bulk.confirm_tag_delete = None;
+                                    }
+                                    if buttons.small_button(egui::RichText::new("Really delete").color(RED)).on_hover_text("Removes the tag from every gallery").clicked() {
                                         delete = Some(*id);
                                     }
                                 } else if buttons.small_button("Delete").on_hover_text("Removes the tag from every gallery").clicked() {
                                     app.bulk.confirm_tag_delete = Some(*id);
                                 }
-                                if buttons.small_button("Rename / merge").clicked() {
+                                if app.bulk.confirm_tag_delete != Some(*id) && buttons.small_button("Rename / merge").clicked() {
                                     app.bulk.renaming = Some((*id, tag.label()));
                                 }
                             }

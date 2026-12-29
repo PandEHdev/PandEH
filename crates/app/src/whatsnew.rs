@@ -29,15 +29,7 @@ pub struct Entry {
     pub blocks: Vec<Block>,
 }
 
-pub fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
-    let mut it = s
-        .trim()
-        .trim_start_matches('v')
-        .split('.')
-        .map(|p| p.parse::<u32>().ok());
-    let v = (it.next()??, it.next()??, it.next()??);
-    it.next().is_none().then_some(v)
-}
+pub use pandeh_lookup::update::parse_version;
 
 pub fn parse(text: &str) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
@@ -212,25 +204,30 @@ pub fn page(w: &mut WhatsNew, save: &mut Option<bool>, ui: &mut egui::Ui) {
             }
         });
         ui.add_space(4.0);
-        for b in &e.blocks {
-            let (indent, text, dot) = match b {
-                Block::Para(p) => {
-                    ui.add(egui::Label::new(crate::help::rich(ui, p, 14.0)).wrap());
-                    ui.add_space(6.0);
-                    continue;
-                }
-                Block::Bullet(p) => (8.0, p, "•"),
-                Block::SubBullet(p) => (26.0, p, "◦"),
-            };
-            ui.horizontal_top(|ui| {
-                ui.add_space(indent);
-                ui.label(RichText::new(dot).size(14.0));
-                ui.add(egui::Label::new(crate::help::rich(ui, text, 14.0)).wrap());
-            });
-            ui.add_space(3.0);
-        }
+        draw(ui, &e.blocks);
     }
     ui.add_space(12.0);
+}
+
+/// A version's text.
+pub fn draw(ui: &mut egui::Ui, blocks: &[Block]) {
+    for b in blocks {
+        let (indent, text, dot) = match b {
+            Block::Para(p) => {
+                ui.add(egui::Label::new(crate::help::rich(ui, p, 14.0)).wrap());
+                ui.add_space(6.0);
+                continue;
+            }
+            Block::Bullet(p) => (8.0, p, "•"),
+            Block::SubBullet(p) => (26.0, p, "◦"),
+        };
+        ui.horizontal_top(|ui| {
+            ui.add_space(indent);
+            ui.label(RichText::new(dot).size(14.0));
+            ui.add(egui::Label::new(crate::help::rich(ui, text, 14.0)).wrap());
+        });
+        ui.add_space(3.0);
+    }
 }
 
 #[cfg(test)]

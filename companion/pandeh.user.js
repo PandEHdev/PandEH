@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PandEH companion
 // @namespace    pandeh
-// @version      1.66
+// @version      1.68
 // @description  Sends the gallery you are looking at to PandEH on this computer, so downloads link up and get their tags without PandEH searching the site.
 // @match        https://e-hentai.org/*
 // @match        https://exhentai.org/*
@@ -50,6 +50,7 @@
       off: Array.isArray(o.off) ? o.off : [],
       likely: o.likely !== false,
       newer: o.newer !== false,
+      viaEh: o.viaEh !== false,
       // { port, installed }: kept only while the script is the one installed with `installed`.
       port: o.port && o.port.port ? o.port : null,
     };
@@ -121,6 +122,7 @@
     });
     const likely = check('Likely marks, on listings and on a gallery\x27s own page', OPTIONS.likely, 'A gallery with the same title as one in your library, most often a copy from another site.');
     const newer = check('Newer version marks', OPTIONS.newer, 'A newer version of a gallery in your library, going by the site\x27s version history or the title.');
+    const viaEh = check('Archive Download on ExHentai opens E-Hentai\x27s page', OPTIONS.viaEh, 'The same archives, with your GP and Credits shown. A gallery only ExHentai has goes back to its own page.');
     line(box, 'div', 'To turn off every listing mark: PandEH\x27s Settings → Browser companion.', 'opacity:.7;font-size:12px;margin:2px 0 8px');
     const prow = line(box, 'div', 'Port: ', 'margin:6px 0');
     const port = line(prow, 'input', '', 'width:80px;background:#1b1c1f;color:#e8e8e8;border:1px solid #666;padding:1px 4px');
@@ -166,6 +168,7 @@
         off: offNow,
         likely: likely.checked,
         newer: newer.checked,
+        viaEh: viaEh.checked,
         port: p && p !== INSTALLED_PORT ? { port: p, installed: INSTALLED_PORT } : null,
       }));
       location.reload();
@@ -1832,7 +1835,9 @@
   // the site's settings, is skipped). Either way the archive server then shows a
   // "ready" page, <x>.hath.network/archive/<gid>/<key>/<n>/<0|1>, whose link
   // (the same with ?start=1) is the file. Nothing here clicks anything for you:
-  // the script only acts on that link, and only when it is there.
+  // the script only acts on that link, and only when it is there. "Original with PandEH"
+  // and "Resample with PandEH" on the first page are the site's own button and that link
+  // in one click.
   //
   // If PandEH cannot take it, the browser downloads it as usual; the gallery
   // was already sent when Archive Download was clicked, so a scan still links it.
@@ -1882,6 +1887,59 @@
       });
     }
 
+    // An archive was asked for with PandEH's button a moment ago: once, for this gallery.
+    const ASKED = 'original:' + gid;
+    function askedFor() {
+      const at = gid ? Number(GM_getValue(ASKED, 0)) : 0;
+      if (at) GM_setValue(ASKED, 0);
+      return Date.now() - at < 30 * 60000;
+    }
+
+    // Opened from ExHentai, and E-Hentai has nothing to offer: a gallery only ExHentai
+    // shows, or no sign-in here. Its own page then, once. Never when an archive may have
+    // been asked for already (the site's settings can skip the choices).
+    function backToEx() {
+      const from = 'archiver-ex:' + gid;
+      const at = gid && SITE === 'e-hentai.org' ? Number(GM_getValue(from, 0)) : 0;
+      if (!at) return false;
+      GM_setValue(from, 0);
+      if (Date.now() - at > 5 * 60000 || document.querySelector('input[name="dltype"], #continue') ||
+        document.documentElement.innerHTML.indexOf('hath.network') >= 0) return false;
+      location.replace(location.href.replace('//e-hentai.org', '//exhentai.org'));
+      return true;
+    }
+
+    // The archive page's choices, straight to PandEH: a button like the site's own above
+    // each of them. The first things Tab reaches on the page, the original before the
+    // resample, as Tab and Enter are the quick way through.
+    function offerArchives() {
+      let sent = false;
+      document.querySelectorAll('form input[name="dltype"]').forEach(function (kind) {
+        const what = { org: 'Original', res: 'Resample' }[kind.value];
+        const form = kind.form;
+        const site = form && form.querySelector('input[type="submit"]');
+        if (!what || !site) return;
+        const row = document.createElement('div');
+        row.style.cssText = 'margin:3px auto';
+        const button = document.createElement('input');
+        button.type = 'button';
+        button.tabIndex = 1;
+        button.value = what + ' with PandEH';
+        button.title = 'Asks the site for this archive, as its own button below does, and downloads it with PandEH';
+        button.style.cssText = 'width:180px;font-weight:bold';
+        button.addEventListener('click', function () {
+          // Pressed twice, it is still asked for once.
+          if (sent) return;
+          sent = true;
+          button.value = 'Asking for it…';
+          GM_setValue(ASKED, Date.now());
+          site.click();
+        });
+        row.appendChild(button);
+        form.parentNode.insertBefore(row, form);
+      });
+    }
+
     function offer(a) {
       if (a.dataset.pandeh) return;
       a.dataset.pandeh = '1';
@@ -1897,6 +1955,7 @@
       note.appendChild(button);
       // Above the site's own link, which is left alone: it downloads in the browser as usual.
       a.parentNode.insertBefore(note, a);
+      if (askedFor()) handOver(a, note);
     }
 
     function look() {
@@ -1904,6 +1963,8 @@
         if (isFileLink(a)) offer(a);
       });
     }
+    if (onArchiver && backToEx()) return;
+    if (onArchiver) offerArchives();
     look();
     // A page that fills in later ("preparing…") is watched until the link appears.
     new MutationObserver(look).observe(document.body, { childList: true, subtree: true });
@@ -1914,6 +1975,14 @@
 
   const box = document.querySelector('#gd5');
   if (!box) return;
+  // Archive Download on ExHentai through E-Hentai, unless that is turned off, or the script
+  // is there (it couldn't come back for a gallery E-Hentai doesn't have).
+  const viaEh = SITE === 'exhentai.org' && OPTIONS.viaEh && OPTIONS.off.indexOf('e-hentai.org') < 0;
+  if (viaEh) {
+    box.querySelectorAll('a[onclick*="archiver.php"]').forEach(function (a) {
+      a.setAttribute('onclick', a.getAttribute('onclick').replace('//exhentai.org/archiver.php', '//e-hentai.org/archiver.php'));
+    });
+  }
   // The links go in the panel of links on the right, spaced evenly with the site's own
   // (below). What PandEH says goes on a line of its own across the bottom of the
   // gallery's box, where long messages fit.
@@ -2044,6 +2113,7 @@
     }
     const gid = (g.url.match(/\/g\/(\d+)\//) || [])[1];
     GM_setValue('gallery:' + gid, JSON.stringify(g));
+    if (viaEh) GM_setValue('archiver-ex:' + gid, Date.now());
     say(v.text + '. Opening its archive choices…');
     call('/api/gallery', { gallery: g }, function () { location.href = url.href; });
   }
@@ -2077,6 +2147,7 @@
       // For the archiver popup, which only knows the gallery number.
       const gid = (g.url.match(/\/g\/(\d+)\//) || [])[1];
       if (gid) GM_setValue('gallery:' + gid, JSON.stringify(g));
+      if (gid && viaEh) GM_setValue('archiver-ex:' + gid, Date.now());
       call('/api/gallery', { gallery: g }, function (v, err) {
         say(err ? err : (v.status === 'waiting' ? 'PandEH will link this download when it arrives.' : (v.status === 'linked' ? 'Linked: ' + v.folder : 'Already linked; tags brought up to date.')));
       });

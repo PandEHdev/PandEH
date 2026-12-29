@@ -3,8 +3,8 @@
 
 use pandeh_core::rusqlite::Connection;
 use pandeh_core::{
-    collections, db, dupes, export, history, internal, pack, pagecache, problems, query, scan,
-    stats, tags, trash, versions,
+    collections, db, dupes, export, history, internal, pack, pagecache, platform, problems, query,
+    scan, stats, tags, trash, versions,
 };
 use std::fs;
 use std::path::Path;
@@ -1255,6 +1255,76 @@ fn a_newer_version_is_found_and_takes_over_the_older_ones_data() {
 }
 
 #[test]
+fn every_older_copy_is_paired_with_the_newest_and_the_site_has_its_say() {
+    let (_tmp, mut conn, lib) = setup();
+    // An ongoing work downloaded four times, the last without its chapters in the name; a
+    // chapter of it on its own; and another work's pages in a compilation.
+    for (name, pages) in [
+        ("[Artist] Harbor Ch. 1-3", 5),
+        ("[Artist] Harbor Ch. 1-5", 9),
+        ("[Artist] Harbor Ch. 1-8", 14),
+        ("[Artist] Harbor", 30),
+    ] {
+        make_gallery(&lib.join(name), pages, 40);
+    }
+    make_gallery(&lib.join("[Artist] Lantern"), 4, 150);
+    make_gallery(&lib.join("[Artist] Collected Stories"), 20, 150);
+    run(&mut conn);
+    let [a, b, c, newest] = [
+        "Harbor Ch. 1-3",
+        "Harbor Ch. 1-5",
+        "Harbor Ch. 1-8",
+        "Harbor",
+    ]
+    .map(|n| id_of(&conn, &format!("[Artist] {n}")));
+    let (lantern, stories) = (
+        id_of(&conn, "[Artist] Lantern"),
+        id_of(&conn, "[Artist] Collected Stories"),
+    );
+    let look = |conn: &rusqlite::Connection| {
+        let mut found: Vec<(i64, i64, usize, bool)> =
+            versions::to_newest(conn, versions::find(conn, None).unwrap())
+                .unwrap()
+                .iter()
+                .map(|v| (v.older, v.newer, v.shared, v.contained))
+                .collect();
+        found.sort_by_key(|v| (v.3, v.2));
+        found
+    };
+    // Each with the newest, though it has over twice the pages; the other title's is a chapter.
+    let all = [
+        (a, newest, 5, false),
+        (b, newest, 9, false),
+        (c, newest, 14, false),
+        (lantern, stories, 4, true),
+    ];
+    assert_eq!(look(&conn), all);
+
+    // Said not to be a version of the newest: not offered for the one below it instead.
+    let entry = history::not_related(&conn, "not versions", &[a, newest], "test").unwrap();
+    assert_eq!(look(&conn), all[1..]);
+    history::undo(&mut conn, entry).unwrap();
+    assert_eq!(look(&conn), all);
+
+    // What the site says: nothing yet; then the newest's gallery (30) began as 10, and b is
+    // linked to version 20 of it, c to the same one, a to nothing.
+    use pandeh_core::chain::{self, Says};
+    assert_eq!(chain::says(&conn, a, newest).unwrap(), None);
+    chain::record(&conn, newest, 30, 10, 30, "", 1).unwrap();
+    chain::record(&conn, b, 20, 10, 30, "", 1).unwrap();
+    chain::record(&conn, c, 30, 10, 30, "", 1).unwrap();
+    let says = |o| chain::says(&conn, o, newest).unwrap();
+    assert_eq!(says(a), Some(Says::HasEarlier));
+    assert_eq!(says(b), Some(Says::Versions));
+    assert_eq!(says(c), Some(Says::SameGallery));
+    chain::record(&conn, c, 40, 10, 40, "", 1).unwrap();
+    assert_eq!(chain::says(&conn, c, newest).unwrap(), Some(Says::OtherWay));
+    // Linked to a gallery of its own: the site has them apart.
+    chain::record(&conn, a, 77, 77, 77, "", 1).unwrap();
+    assert_eq!(chain::says(&conn, a, newest).unwrap(), None);
+}
+
+#[test]
 fn a_chapter_in_a_compilation_is_found_by_content_marked_and_taken_back() {
     let (_tmp, mut conn, lib) = setup();
     // A 4-page chapter, and a 12-page compilation holding the same files renamed (005 to 008).
@@ -1527,7 +1597,17 @@ fn pandehs_own_markers_stay_with_the_copy_they_describe() {
     tags::add(&conn, old, "female", "glasses", tags::SOURCE_USER).unwrap();
     internal::set(&conn, old, internal::IMAGE_DOWNLOAD, true).unwrap();
     internal::set(&conn, old, internal::REVIEWED, true).unwrap();
+    internal::set_update_way(&conn, old, Some(internal::UPDATE_BY_IMAGES)).unwrap();
     versions::carry_over(&conn, old, new).unwrap();
+    // How to get its updates goes with the gallery, unless the newer copy has its own.
+    let ways = |id| {
+        [internal::UPDATE_BY_ARCHIVE, internal::UPDATE_BY_IMAGES]
+            .map(|w| internal::has(&conn, id, w).unwrap())
+    };
+    assert_eq!(ways(new), [false, true]);
+    internal::set_update_way(&conn, new, Some(internal::UPDATE_BY_ARCHIVE)).unwrap();
+    versions::carry_over(&conn, old, new).unwrap();
+    assert_eq!(ways(new), [true, false]);
     let has = |id, ns: &str, name: &str| {
         tags::for_gallery(&conn, id)
             .unwrap()
@@ -1785,4 +1865,142 @@ fn only_an_export_file_is_imported_and_the_trash_is_emptied_on_time() {
     fs::create_dir_all(trash.join("99999999999-Just now")).unwrap();
     assert_eq!(trash::purge_trash(&lib), 1);
     assert!(!trash.join("1000-Long ago").exists() && trash.join("99999999999-Just now").exists());
+}
+
+/// The date a copy of a gallery shows is its folder's or archive's: packing keeps it.
+#[test]
+fn packing_and_unpacking_keep_the_dates() {
+    use std::time::{Duration, SystemTime};
+    let (_tmp, mut conn, lib) = setup();
+    make_gallery(&lib.join("Old one"), 3, 5);
+    // A winter day in 2014, and pages from two days before; even seconds, as a zip has them.
+    let day = SystemTime::UNIX_EPOCH + Duration::from_secs(1_390_000_000);
+    let pages = day - Duration::from_secs(2 * 86_400);
+    for i in 1..=3 {
+        platform::set_modified(&lib.join("Old one").join(format!("00{i}.jpg")), pages).unwrap();
+    }
+    platform::set_modified(&lib.join("Old one"), day).unwrap();
+    run(&mut conn);
+    let id = id_of(&conn, "Old one");
+    let modified = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
+    let shown = |conn: &Connection| -> i64 {
+        conn.query_row("SELECT mtime FROM galleries WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    let before = shown(&conn);
+    assert_eq!(before, 1_390_000_000_000_000_000);
+
+    let rel = pack::pack(&lib, "Old one").unwrap();
+    assert_eq!(modified(&lib.join(&rel)), day);
+    scan::repacked(&conn, id, &lib, &rel).unwrap();
+    assert_eq!(shown(&conn), before);
+
+    let rel = pack::unpack(&lib, &rel).unwrap();
+    assert_eq!(modified(&lib.join(&rel)), day);
+    assert_eq!(modified(&lib.join(&rel).join("002.jpg")), pages);
+    scan::repacked(&conn, id, &lib, &rel).unwrap();
+    assert_eq!(shown(&conn), before);
+}
+
+/// Without a scan: the row follows the files, and the next scan finds nothing to do.
+#[test]
+fn a_repacked_gallery_is_the_same_one_at_once() {
+    let (_tmp, mut conn, lib) = setup();
+    make_gallery(&lib.join("Row"), 3, 5);
+    make_gallery(&lib.join("Other"), 2, 50);
+    run(&mut conn);
+    let id = id_of(&conn, "Row");
+    conn.execute("UPDATE galleries SET rating=4 WHERE id=?1", [id])
+        .unwrap();
+    let rel = pack::pack(&lib, "Row").unwrap();
+    // A scan that ran just between has made a row of its own for the archive.
+    conn.execute(
+        "INSERT INTO galleries(root_id, path, kind, folder_name, display_title, fingerprint, page_count, size_bytes, mtime, added_at)
+         SELECT root_id, 'Row.cbz', 1, 'Row.cbz', 'Row', fingerprint, 3, 1, 1, 1 FROM galleries WHERE id=?1",
+        [id],
+    )
+    .unwrap();
+    scan::repacked(&conn, id, &lib, &rel).unwrap();
+    let g = query::gallery(&conn, id).unwrap().unwrap();
+    assert_eq!(
+        (g.kind, g.path.as_str(), g.rating, g.missing, g.page_count),
+        (scan::KIND_ARCHIVE, "Row.cbz", 4.0, false, 3)
+    );
+    let r = run(&mut conn);
+    assert_eq!((r.added, r.updated, r.moved, r.missing), (0, 0, 0, 0));
+    let there: i64 = conn
+        .query_row("SELECT COUNT(*) FROM galleries WHERE missing=0", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(there, 2);
+}
+
+/// Stopped or ended halfway: what was packed can be undone, the rest is passed over.
+#[test]
+fn a_run_of_packing_cut_short_can_be_undone() {
+    let (_tmp, mut conn, lib) = setup();
+    for (i, name) in ["A", "B", "C"].iter().enumerate() {
+        make_gallery(&lib.join(name), 3, 10 * (i as u32 + 1));
+    }
+    run(&mut conn);
+    let ids = ["A", "B", "C"].map(|n| id_of(&conn, n));
+    let files = serde_json::json!({ "pack": ids.map(|i| (i, "unpack")) });
+    let running = history::begin_files(&conn, "Packing 3 galleries", &ids, files).unwrap();
+    let entry = history::list(&conn, 1).unwrap()[0].id;
+    let rel = pack::pack(&lib, "B").unwrap();
+    scan::repacked(&conn, ids[1], &lib, &rel).unwrap();
+    let why = history::undo(&mut conn, entry).unwrap_err();
+    assert!(format!("{why:#}").contains("still going on"), "{why:#}");
+    // As when the program ends here: nobody finishes the entry.
+    drop(running);
+    history::undo(&mut conn, entry).unwrap();
+    for name in ["A", "B", "C"] {
+        assert!(lib.join(name).is_dir() && !lib.join(format!("{name}.cbz")).exists());
+    }
+    assert_eq!(id_of(&conn, "B"), ids[1]);
+
+    // Finished with nothing done: no entry.
+    let n = history::list(&conn, 10).unwrap().len();
+    let none = serde_json::json!({ "pack": [] });
+    history::begin_files(&conn, "Packing", &ids, none.clone())
+        .unwrap()
+        .finish(&conn, "Packed", &[], none)
+        .unwrap();
+    assert_eq!(history::list(&conn, 10).unwrap().len(), n);
+}
+
+/// The library folder goes away while packing (a share after hibernation) and comes back.
+#[test]
+fn packing_waits_for_the_drive() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (tmp, _conn, lib) = setup();
+    make_gallery(&lib.join("Far"), 3, 5);
+    let away = tmp.path().join("away");
+    fs::rename(&lib, &away).unwrap();
+    let stop = AtomicBool::new(false);
+    let said = std::cell::Cell::new(0);
+    let back = |_: &str| {
+        said.set(said.get() + 1);
+        fs::rename(&away, &lib).unwrap();
+    };
+    let control = pack::Control {
+        stop: &stop,
+        say: &back,
+    };
+    let rel = pack::pack_steadily(&lib, "Far", "cbz", &control).unwrap();
+    assert!(lib.join(&rel).is_file() && said.get() == 1);
+
+    // Still away when Stop is pressed: it ends, and nothing was touched.
+    fs::rename(&lib, &away).unwrap();
+    let press = |_: &str| stop.store(true, Ordering::Relaxed);
+    let control = pack::Control {
+        stop: &stop,
+        say: &press,
+    };
+    let why = pack::unpack_steadily(&lib, &rel, &control).unwrap_err();
+    assert!(pack::is_stop(&why), "{why:#}");
+    assert!(away.join(&rel).is_file() && !lib.exists());
 }

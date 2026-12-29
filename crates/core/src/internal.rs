@@ -49,6 +49,37 @@ pub fn hidden(conn: &Connection) -> Result<std::collections::HashSet<i64>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The user turned updates off for it: a newer version on the site isn't pointed out or
+/// downloaded by itself, and none replaces this copy unless the user says so.
+pub const UPDATES_OFF: &str = "updates off";
+
+/// How the user wants its newer versions downloaded, whatever Settings say: as an archive,
+/// or image by image. At most one of the two; a newer version takes it over.
+pub const UPDATE_BY_ARCHIVE: &str = "update by archive";
+pub const UPDATE_BY_IMAGES: &str = "update by images";
+
+/// Set it (one of the two above), or None: as Settings say.
+pub fn set_update_way(conn: &Connection, gallery_id: i64, way: Option<&str>) -> Result<()> {
+    for name in [UPDATE_BY_ARCHIVE, UPDATE_BY_IMAGES] {
+        set(conn, gallery_id, name, way == Some(name))?;
+    }
+    Ok(())
+}
+
+/// The galleries with updates turned off.
+pub fn updates_off(conn: &Connection) -> Result<std::collections::HashSet<i64>> {
+    marked(conn, UPDATES_OFF)
+}
+
+/// The galleries with this internal tag.
+pub fn marked(conn: &Connection, name: &str) -> Result<std::collections::HashSet<i64>> {
+    let mut st = conn.prepare_cached(
+        "SELECT gt.gallery_id FROM tags t JOIN gallery_tags gt ON gt.tag_id=t.id WHERE t.namespace=?1 AND t.name=?2",
+    )?;
+    let rows = st.query_map([NAMESPACE, name], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Every internal tag, for the tag box's suggestions and the docs.
 pub const ALL: &[&str] = &[
     AUTO_MATCHED,
@@ -64,10 +95,15 @@ pub const ALL: &[&str] = &[
     IMAGE_DOWNLOAD,
     EDITION_CHECKED,
     HIDDEN,
+    UPDATES_OFF,
+    UPDATE_BY_ARCHIVE,
+    UPDATE_BY_IMAGES,
 ];
 
 /// Turn an internal tag on or off for a gallery.
 pub fn set(conn: &Connection, gallery_id: i64, name: &str, on: bool) -> Result<()> {
+    // Several places find that the site has a newer version; none marks one with updates off.
+    let on = on && !(name == NEWER_VERSION && has(conn, gallery_id, UPDATES_OFF)?);
     if on {
         tags::add(conn, gallery_id, NAMESPACE, name, tags::SOURCE_IMPORTED)
     } else {

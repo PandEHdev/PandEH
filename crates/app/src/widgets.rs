@@ -464,6 +464,20 @@ impl Widget for Spinner {
     }
 }
 
+/// How many a button acts on, after its label: nothing for one (or none), " (3)" for more.
+pub fn count(n: usize) -> String {
+    if n > 1 {
+        format!(" ({n})")
+    } else {
+        String::new()
+    }
+}
+
+/// "1 gallery", "3 galleries".
+pub fn galleries(n: usize) -> String {
+    format!("{n} galler{}", if n == 1 { "y" } else { "ies" })
+}
+
 /// `ui.spinner()`, the slow kind.
 pub fn spinner(ui: &mut Ui) -> Response {
     ui.add(Spinner::new())

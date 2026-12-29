@@ -224,9 +224,8 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     }
     let mut open = true;
     let mut close = false;
-    egui::Window::new("Setup")
+    egui::Window::new("Setup wizard")
         .open(&mut open)
-        .collapsible(false)
         .resizable(true)
         .default_size([820.0, 520.0])
         .pivot(egui::Align2::CENTER_CENTER)
@@ -429,9 +428,10 @@ fn welcome(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-/// Where downloads go, asked with the library folders: the library's folder (the first
-/// inbox, else the first library folder, following them), or a folder of their own.
+/// Where downloads go, asked with the library folders: Automatic (the first inbox, else the
+/// first library folder, following them), or another folder.
 fn download_folder(app: &mut App, ui: &mut egui::Ui) {
+    use crate::downloads_ui::{outside_library, ALTERNATE, AUTOMATIC, OUTSIDE};
     let library = app.library_download_dir();
     if app.downloads.follow {
         app.downloads.dir = library.clone().unwrap_or_default();
@@ -439,8 +439,10 @@ fn download_folder(app: &mut App, ui: &mut egui::Ui) {
     ui.strong("Downloads");
     ui.horizontal(|ui| {
         ui.label("Save downloads to");
-        ui.radio_value(&mut app.downloads.follow, true, "The library's folder").on_hover_text("The first inbox folder, else the first library folder; it follows them as they change");
-        ui.radio_value(&mut app.downloads.follow, false, "A folder of their own");
+        ui.radio_value(&mut app.downloads.follow, true, AUTOMATIC.0)
+            .on_hover_text(AUTOMATIC.1);
+        ui.radio_value(&mut app.downloads.follow, false, ALTERNATE.0)
+            .on_hover_text(ALTERNATE.1);
     });
     if app.downloads.follow {
         match &library {
@@ -460,7 +462,11 @@ fn download_folder(app: &mut App, ui: &mut egui::Ui) {
                     .desired_width(f32::INFINITY),
             );
         });
-        ui.weak("Best inside a library folder, so the scan finds what is downloaded.");
+        if outside_library(&app.roots, &app.downloads.dir) {
+            ui.colored_label(crate::lookup_ui::WARN, OUTSIDE);
+        } else {
+            ui.weak("Best inside a library folder, so the scan finds what is downloaded.");
+        }
     }
     ui.weak("The rest is in Settings → Downloads.");
 }
@@ -474,6 +480,8 @@ fn done(app: &mut App, ui: &mut egui::Ui) {
         }
         ui.add_space(6.0);
     }
+    crate::updates::setting(app, ui);
+    ui.add_space(6.0);
     egui::Grid::new("wizard-summary")
         .num_columns(2)
         .spacing([16.0, 4.0])

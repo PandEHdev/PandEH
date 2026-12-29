@@ -1382,7 +1382,9 @@ pub fn quick_tag(app: &mut App, ctx: &egui::Context) {
     let Some(gid) = app.current_gid() else { return };
     let mut keep = true;
     let mut add: Option<String> = None;
+    let mut open = true;
     egui::Window::new("Add tag")
+        .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_TOP, [0.0, 60.0])
@@ -1420,7 +1422,7 @@ pub fn quick_tag(app: &mut App, ctx: &egui::Context) {
         text.clear();
         app.org.tag_ac.items.clear();
     }
-    if keep {
+    if keep && open {
         app.org.quick_tag = Some(text);
     } else {
         app.org.tag_ac.items.clear();
@@ -1597,6 +1599,27 @@ fn cover_marks(app: &mut App, ui: &egui::Ui, card: &pandeh_core::query::Card, pi
     );
 }
 
+impl App {
+    /// Download the newest version (`url`): opens it in the browser, and notes that it is to
+    /// replace these copies, the nearest to it first.
+    pub fn get_newest(&mut self, ctx: &egui::Context, copies: &[i64], url: &str) {
+        let now = pandeh_core::now_ms();
+        let noted = pandeh_lookup::companion::want_newer_for(&self.conn, copies, url, now);
+        self.status = Some(match noted {
+            Ok(()) if self.companion.server.is_some() => {
+                let which = match copies.len() {
+                    1 => "this copy".to_string(),
+                    n => format!("these {n} copies"),
+                };
+                format!("Opened in your browser: pick the archive there, then Download with PandEH. It replaces {which} once it's in the library.")
+            }
+            Ok(()) => "Opened in your browser. The browser companion is off, so download it there yourself (Settings → Browser companion turns it on).".into(),
+            Err(e) => format!("Could not note which copy it replaces: {e:#}"),
+        });
+        ctx.open_url(egui::OpenUrl::new_tab(url));
+    }
+}
+
 /// Under the title in Details: the site's newer version (with its link) and the
 /// other copies of the same work in the library (the site's version chain).
 fn version_notes(
@@ -1608,7 +1631,29 @@ fn version_notes(
 ) {
     const AMBER: Color32 = Color32::from_rgb(235, 175, 60);
     let place = pandeh_core::chain::place(&app.conn, gid).ok().flatten();
+    let off = app.tools.updates_off.contains(&gid);
+    let mut turn: Option<bool> = None;
+    let mut update_way = None;
+    if off {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Updates are off for this gallery.");
+            if let Some(url) = place.as_ref().and_then(|p| p.newest_on_site.as_ref()) {
+                ui.hyperlink_to("The site has a newer version", url)
+                    .on_hover_text(url);
+            }
+        });
+        if ui
+            .small_button("Turn on updates")
+            .on_hover_text(
+                "Newer versions are pointed out, and downloaded by itself where that is on, again",
+            )
+            .clicked()
+        {
+            turn = Some(true);
+        }
+    }
     match place.as_ref().and_then(|p| p.newest_on_site.clone()) {
+        _ if off => {}
         Some(url) => {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(AMBER, "The site has a newer version of this gallery.");
@@ -1622,13 +1667,22 @@ fn version_notes(
                 .on_hover_text(tip)
                 .clicked()
             {
-                app.status = Some(match pandeh_lookup::companion::want_newer(&app.conn, gid, &url, pandeh_core::now_ms()) {
-                    Ok(()) if app.companion.server.is_some() => "Opened in your browser: pick the archive there, then Download with PandEH. It replaces this copy once it's in the library.".into(),
-                    Ok(()) => "Opened in your browser. The browser companion is off, so download it there yourself (Settings → Browser companion turns it on).".into(),
-                    Err(e) => format!("Could not note which copy it replaces: {e:#}"),
-                });
-                ctx.open_url(egui::OpenUrl::new_tab(&url));
+                app.get_newest(ctx, &[gid], &url);
             }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .small_button("Turn off updates")
+                    .on_hover_text(crate::tools::UPDATES_TIP)
+                    .clicked()
+                {
+                    turn = Some(false);
+                }
+                let button = egui::Button::new("How to update").small();
+                let (resp, inner) = egui::containers::menu::MenuButton::from_button(button)
+                    .ui(ui, |ui| app.update_way_menu(ui, &[gid]));
+                resp.on_hover_text(crate::tools::UPDATE_WAY_TIP);
+                update_way = inner.and_then(|i| i.inner);
+            });
         }
         // Matched before its versions were read: the page count says so, less surely.
         None if newer_version => {
@@ -1636,6 +1690,12 @@ fn version_notes(
                 .on_hover_text("The background update check, or Refresh linked in the Lookup view, reads its versions and gives the link to the newest (on Koakuma, the gallery's page has it).");
         }
         None => {}
+    }
+    if let Some(on) = turn {
+        app.set_updates(ctx, vec![gid], on);
+    }
+    if let Some(way) = update_way {
+        app.set_update_way(ctx, vec![gid], way);
     }
     let Some(place) = place.filter(|p| !p.copies.is_empty()) else {
         return;

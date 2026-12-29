@@ -17,8 +17,10 @@ pub mod ehentai;
 pub mod hentainexus;
 pub mod llm;
 pub mod net;
+pub mod newer;
 pub mod schale;
 pub mod torrents;
+pub mod update;
 
 use anyhow::Result;
 use pandeh_core::log as L;
@@ -85,6 +87,8 @@ pub struct Metadata {
     pub rating: Option<f64>,
     /// The gallery's size on the site in bytes (its original files), when it gave one.
     pub size: Option<i64>,
+    /// When this version was posted (ms), when the site said (E-Hentai's metadata reply).
+    pub posted: Option<i64>,
     /// The gallery number asked for, when the site answered with the gallery it was merged
     /// into (Koakuma leads a merged gallery's link to the one it joined): the gallery's link
     /// is moved to this one.
@@ -684,6 +688,20 @@ pub fn providers() -> Vec<&'static dyn Provider> {
         &schale::SCHALE,
         &hentainexus::HENTAINEXUS,
     ]
+}
+
+/// Every name something is saved under in the credential store: the sites' sign-ins and the
+/// AI check's key. Removing PandEH's data clears them all, so anything new kept there
+/// belongs in this list.
+pub fn credential_names() -> Vec<&'static str> {
+    let mut names: Vec<&str> = providers()
+        .iter()
+        .flat_map(|p| [p.site(), p.pace_key()])
+        .chain([llm::KEY_SITE])
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// A site's place in the metadata order (lower comes first): sister sites share one;
@@ -2689,6 +2707,7 @@ fn metadata_json(m: &Metadata) -> Value {
 
 fn metadata_from(v: &Value) -> Option<Metadata> {
     Some(Metadata {
+        posted: None,
         id: v["id"].as_str()?.to_string(),
         title: v["title"].as_str()?.to_string(),
         title_jpn: v["title_jpn"].as_str().unwrap_or("").to_string(),

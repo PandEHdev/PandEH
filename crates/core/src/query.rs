@@ -200,8 +200,8 @@ impl SortKey {
             | SortKey::Collection
             | SortKey::Artist
             | SortKey::Group => "added_at",
-            SortKey::Title => "display_title COLLATE NOCASE",
-            SortKey::Folder => "folder_name COLLATE NOCASE",
+            SortKey::Title => "display_title",
+            SortKey::Folder => "folder_name",
             SortKey::LastRead => "last_read_at",
             SortKey::Pages => "page_count",
 
@@ -237,6 +237,9 @@ fn order_sql(sort: SortKey, dir: &str) -> (String, String, String) {
             format!("{} {dir}, g.site_rating", crate::search::ANY_RATING),
             false,
         ),
+        // As a shelf would: a name before the same one with a number, 2 before 10.
+        SortKey::Title => ("title_key(g.display_title)".to_string(), false),
+        SortKey::Folder => ("title_key(g.folder_name)".to_string(), false),
         other => (format!("g.{}", other.column()), false),
     };
     let nulls = if nulls_last {
@@ -247,7 +250,7 @@ fn order_sql(sort: SortKey, dir: &str) -> (String, String, String) {
     (
         with,
         join,
-        format!("{nulls}{expr} {dir}, g.display_title COLLATE NOCASE {dir}, g.id {dir}"),
+        format!("{nulls}{expr} {dir}, title_key(g.display_title) {dir}, g.display_title COLLATE NOCASE {dir}, g.id {dir}"),
     )
 }
 
@@ -473,18 +476,16 @@ pub fn list_rows(
         japanese: true,
         ..crate::meta::TitleParts::NONE
     };
-    let mut shown: Vec<(String, ListRow)> = st
+    let mut shown: Vec<(Vec<u8>, ListRow)> = st
         .query_map(rusqlite::params_from_iter(values), |r| {
             let (title, folder, edited, jpn): (String, String, i64, String) =
                 (r.get(1)?, r.get(2)?, r.get(3)?, r.get(5)?);
             let text = parts.shown(&folder, &title, edited != 0, &jpn);
             let em = text_em(&text);
             let key = if by_shown {
-                sort_parts
-                    .shown(&folder, &title, edited != 0, &jpn)
-                    .to_lowercase()
+                crate::natsort::title_key(&sort_parts.shown(&folder, &title, edited != 0, &jpn))
             } else {
-                String::new()
+                Vec::new()
             };
             Ok((
                 key,
@@ -497,7 +498,7 @@ pub fn list_rows(
         })?
         .collect::<rusqlite::Result<_>>()?;
     if by_shown {
-        shown.sort_by(|a, b| crate::natsort::natural_cmp(&a.0, &b.0).then(a.1.id.cmp(&b.1.id)));
+        shown.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.id.cmp(&b.1.id)));
         if spec.desc {
             shown.reverse();
         }

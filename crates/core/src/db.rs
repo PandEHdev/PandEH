@@ -706,6 +706,39 @@ fn configure(conn: &Connection) -> Result<()> {
          PRAGMA mmap_size=268435456;",
     )?;
     add_regexp(conn)?;
+    add_title_key(conn)?;
+    add_this_machine(conn)?;
+    Ok(())
+}
+
+/// `this_machine()`: this computer's name, for ROOT_PATH.
+fn add_this_machine(conn: &Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    conn.create_scalar_function(
+        "this_machine",
+        0,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |_| Ok(machine_name()),
+    )?;
+    Ok(())
+}
+
+/// `title_key(text)`: what titles and folder names are sorted by (natsort::title_key).
+fn add_title_key(conn: &Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    conn.create_scalar_function(
+        "title_key",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            Ok(match ctx.get_raw(0) {
+                rusqlite::types::ValueRef::Text(t) => {
+                    crate::natsort::title_key(&String::from_utf8_lossy(t))
+                }
+                _ => Vec::new(),
+            })
+        },
+    )?;
     Ok(())
 }
 
@@ -1094,13 +1127,15 @@ pub fn add_root(conn: &Connection, name: &str, path: &str, role: RootRole) -> Re
     Ok(conn.last_insert_rowid())
 }
 
+/// SQL: where the library folder `r` (of `roots`) is on this computer. `roots.path` alone is
+/// where it was when it was added: after the library moved, that is the wrong place.
+pub const ROOT_PATH: &str = "COALESCE((SELECT l.path FROM root_locations l WHERE l.root_id=r.id AND l.machine=this_machine()), r.path)";
+
 pub fn list_roots(conn: &Connection) -> Result<Vec<Root>> {
-    // A per-machine location, when one is recorded, overrides the stored path.
-    let mut st = conn.prepare(
-        "SELECT r.id, r.name, COALESCE((SELECT l.path FROM root_locations l WHERE l.root_id=r.id AND l.machine=?1), r.path), r.role, r.cache_mode
-         FROM roots r ORDER BY r.id",
-    )?;
-    let rows = st.query_map([machine_name()], |r| {
+    let mut st = conn.prepare(&format!(
+        "SELECT r.id, r.name, {ROOT_PATH}, r.role, r.cache_mode FROM roots r ORDER BY r.id"
+    ))?;
+    let rows = st.query_map([], |r| {
         Ok(Root {
             id: r.get(0)?,
             name: r.get(1)?,

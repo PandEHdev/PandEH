@@ -402,6 +402,70 @@ pub fn record_files(
     )
 }
 
+/// The entries of files being changed right now, by this program, each with its database: not
+/// to be undone meanwhile.
+static UNDERWAY: std::sync::Mutex<Vec<(String, i64)>> = std::sync::Mutex::new(Vec::new());
+
+fn underway_key(conn: &Connection, entry: i64) -> (String, i64) {
+    (conn.path().unwrap_or_default().to_string(), entry)
+}
+
+/// A long change to files on disk, kept from before its first file: stopped or cut short, what
+/// it did so far can still be undone. `finish` writes down what was done in the end.
+pub struct Underway {
+    entry: i64,
+    key: (String, i64),
+}
+
+/// `files` says how to reverse all that is planned; undoing passes over what was not done.
+pub fn begin_files(
+    conn: &Connection,
+    summary: &str,
+    ids: &[i64],
+    files: Value,
+) -> Result<Underway> {
+    let entry = record_files(conn, summary, ids, json!([]), files)?;
+    let key = underway_key(conn, entry);
+    UNDERWAY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.clone());
+    Ok(Underway { entry, key })
+}
+
+impl Underway {
+    /// What was really done: the entry says so from now on, or goes if that is nothing.
+    pub fn finish(self, conn: &Connection, summary: &str, ids: &[i64], files: Value) -> Result<()> {
+        if ids.is_empty() {
+            conn.execute("DELETE FROM history WHERE id=?1", [self.entry])?;
+        } else {
+            let kept = conn.execute(
+                "UPDATE history SET summary=?2, ids=?3, undo=?4 WHERE id=?1",
+                params![
+                    self.entry,
+                    summary,
+                    id_list(ids),
+                    json!({ "restore": [], "files": files }).to_string()
+                ],
+            )?;
+            if kept == 0 {
+                // Pushed out of the history by all that was changed meanwhile.
+                record_files(conn, summary, ids, json!([]), files)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Underway {
+    fn drop(&mut self) {
+        UNDERWAY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|e| *e != self.key);
+    }
+}
+
 /// A collection as it is now: to keep before renaming or deleting it.
 pub fn capture_collection(conn: &Connection, cid: i64) -> Result<Value> {
     let row: Option<(String, i64)> = conn
@@ -623,6 +687,13 @@ pub fn undo(conn: &mut Connection, id: i64) -> Result<String> {
     if undone.is_some() {
         bail!("already undone: {summary}");
     }
+    if UNDERWAY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&underway_key(conn, id))
+    {
+        bail!("it is still going on: stop it first ({summary})");
+    }
     if let Some(later) = later_change(conn, id, &ids)? {
         bail!("a later change to the same galleries has to be undone first: {later}");
     }
@@ -810,13 +881,21 @@ fn undo_files(conn: &mut Connection, files: &Value) -> Result<()> {
             failed.push(format!("{}: its folder is offline", g.folder_name));
             continue;
         };
+        // Never got to, in a run that was cut short: it is as it was.
+        if (how == "unpack") == (g.kind == crate::scan::KIND_FOLDER) {
+            continue;
+        }
         let done = if how == "unpack" {
             crate::pack::unpack(root, &g.path)
         } else {
             crate::pack::pack_as(root, &g.path, how)
         };
         match done {
-            Ok(_) => packed = true,
+            Ok(rel) => {
+                packed = true;
+                // The scan below does it otherwise.
+                let _ = crate::scan::repacked(conn, gid, root, &rel);
+            }
             Err(e) => failed.push(format!("{}: {e:#}", g.folder_name)),
         }
     }

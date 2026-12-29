@@ -60,7 +60,9 @@ Say what you could not check (a live site, another system) rather than implying 
 - **Untrusted input:** archives, pictures, metadata files and web pages. Keep the limits and path
   checks, and add a case to `crates/core/tests/hostile.rs` when you touch them.
 - **Be polite to the sites.** Keep the pacing and its minimums, don't work around bot checks, and
-  don't add a request that spends a user's points or quota without them starting it.
+  don't add a request that spends a user's points or quota without them starting it. The one
+  exception, Download newer versions by itself, is off until turned on, held to the limits set
+  there, and has all its spending in `crates/lookup/src/newer.rs`: keep it there.
 - **Follow E-Hentai** for tags, namespaces and colours. Decensored, uncensored and colorized
   editions are not the original: never duplicates or newer versions of it.
 

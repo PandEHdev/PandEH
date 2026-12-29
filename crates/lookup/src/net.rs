@@ -28,6 +28,20 @@ impl Default for Http {
 }
 
 impl Http {
+    /// For a new version of PandEH: HTTPS only, wherever a redirect leads (GitHub keeps its
+    /// files on another host).
+    pub fn https_only() -> Http {
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .https_only(crate::update::stand_in().is_none())
+            .timeout_global(Some(Duration::from_secs(30)))
+            .user_agent("Mozilla/5.0 (compatible; PandEH)")
+            .build();
+        Http {
+            agent: config.into(),
+        }
+    }
+
     /// Download a file (a cover image for the review list).
     pub fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
         let mut resp = self

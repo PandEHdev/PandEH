@@ -1,9 +1,10 @@
 //! Archive downloads, independent of the browser: a persistent queue, several
 //! at once (up to 10, the archive servers' own limit), resumed where they
 //! stopped (a `.part` file and an HTTP range request), retried on network
-//! errors. Only links the user already obtained are downloaded: requesting an
-//! archive on E-Hentai (which spends GP) stays in the browser. HentaiNexus's
-//! download links need the user's sign-in, sent only to its own hosts.
+//! errors. Only links already obtained are downloaded: requesting an archive on
+//! E-Hentai (which spends GP) stays in the browser, but for newer versions when the
+//! user turned that on (see newer). HentaiNexus's download links need the user's
+//! sign-in, sent only to its own hosts.
 
 use anyhow::{Context, Result};
 use pandeh_core::log as L;
@@ -70,6 +71,11 @@ pub trait Fetch: Send + Sync {
         let mut text = String::new();
         body.reader.take(8 << 20).read_to_string(&mut text)?;
         Ok((body.status, text))
+    }
+    /// Send a form to E-Hentai or ExHentai with the sign-in: how an archive is asked for.
+    /// It can cost GP, so only `newer` does it, and a stand-in that doesn't say how refuses.
+    fn submit(&self, _url: &str, _form: &str, _cookie: Option<&str>) -> Result<(u16, String)> {
+        anyhow::bail!("nothing can be sent from here")
     }
 }
 
@@ -428,6 +434,31 @@ impl Fetch for HttpFetch {
             .read_to_string()?;
         Ok((status, text))
     }
+
+    fn submit(&self, url: &str, form: &str, cookie: Option<&str>) -> Result<(u16, String)> {
+        let host = url.split('/').nth(2).unwrap_or("");
+        anyhow::ensure!(
+            url.starts_with("https://") && (host == "e-hentai.org" || host == "exhentai.org"),
+            "not a page of E-Hentai's or ExHentai's"
+        );
+        // Sent once: a second try could pay twice.
+        let resp = self
+            .agent
+            .post(url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Cookie", cookie.unwrap_or(""))
+            .config()
+            .max_redirects(0)
+            .build()
+            .send(form)?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .into_body()
+            .with_config()
+            .limit(8 << 20)
+            .read_to_string()?;
+        Ok((status, text))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -517,6 +548,7 @@ pub struct Live {
 /// or with no gallery page to link. With `finished_before` (ms), only those finished
 /// before then. Returns how many went.
 pub fn clear_finished(conn: &Connection, finished_before: Option<i64>) -> Result<usize> {
+    crate::newer::keep_count(conn, pandeh_core::now_ms())?;
     Ok(conn.execute(
         "DELETE FROM downloads WHERE state='done' AND (linked=1 OR gallery_url='') AND (?1 IS NULL OR COALESCE(finished_at, added_at) < ?1)",
         [finished_before],
@@ -688,11 +720,17 @@ pub fn file_link(url: &str) -> String {
 }
 
 /// The file link on an archive server's "ready" page ("Click Here To Start Downloading").
-fn start_link(page: &str) -> Option<String> {
+pub(crate) fn start_link(page: &str, at: &str) -> Option<String> {
+    let server: String = at.split('/').take(3).collect::<Vec<_>>().join("/");
     page.split("href=\"")
         .skip(1)
         .filter_map(|rest| rest.split('"').next())
         .map(|h| h.replace("&amp;", "&"))
+        // Written without the server, it is the page's own.
+        .map(|h| match h.starts_with('/') && !h.starts_with("//") {
+            true => format!("{server}{h}"),
+            false => h,
+        })
         .find(|h| h.starts_with("http") && h.contains("/archive/") && h.contains("start=1"))
 }
 
@@ -859,6 +897,7 @@ impl Manager {
                 let _ = std::fs::remove_dir_all(work_path(&dir, id, &name));
             }
         }
+        crate::newer::keep_count(conn, pandeh_core::now_ms())?;
         conn.execute("DELETE FROM downloads WHERE id=?1", [id])?;
         Ok(())
     }
@@ -929,7 +968,7 @@ pub fn rename(conn: &Connection, id: i64, stem: &str) -> Result<String> {
         .map(|f| f.to_string_lossy().to_string())
         .unwrap_or_default();
     let candidates: Vec<(i64, String, String)> = {
-        let mut st = conn.prepare("SELECT g.id, r.path, g.path FROM galleries g JOIN roots r ON r.id=g.root_id WHERE g.folder_name=?1")?;
+        let mut st = conn.prepare(&format!("SELECT g.id, {}, g.path FROM galleries g JOIN roots r ON r.id=g.root_id WHERE g.folder_name=?1", pandeh_core::db::ROOT_PATH))?;
         let rows = st.query_map([&file], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         rows.collect::<pandeh_core::rusqlite::Result<_>>()?
     };
@@ -1090,7 +1129,8 @@ fn schedule(inner: Arc<Inner>) {
 }
 
 /// Why a download did not finish this time.
-enum Stop {
+#[derive(Debug)]
+pub(crate) enum Stop {
     /// Paused by the user (or the program closing).
     Paused,
     /// Worth trying again (network trouble).
@@ -1310,7 +1350,7 @@ fn fetch_once(
                 }
             }
             let page = String::from_utf8_lossy(&page).to_string();
-            if let Some(next) = start_link(&page) {
+            if let Some(next) = start_link(&page, url) {
                 return Err(Stop::Follow(next));
             }
             if let Some(limit) = limit_reached(&page) {
@@ -1617,7 +1657,7 @@ pub fn original_cost(bytes: u64) -> f64 {
 /// The site's ban or limit notice in a page, as a reason to stop: with when the ban ends as
 /// a time of day (the notice's "expires in 59 minutes" is stale once read later), or when
 /// it was refused if the notice doesn't say.
-fn refused(page: &str, now_ms: i64) -> Option<String> {
+pub(crate) fn refused(page: &str, now_ms: i64) -> Option<String> {
     if !(page.contains("temporarily banned") || page.contains("excessive pageloads")) {
         return None;
     }
@@ -1662,6 +1702,22 @@ pub fn is_refusal(msg: &str) -> bool {
     msg.contains(BANNED) || msg.contains(REFUSED)
 }
 
+/// Whether an image download's error is the image limit: it can go on later by itself.
+pub(crate) fn is_image_limit(msg: &str) -> bool {
+    msg.starts_with("stopped at ") || msg.starts_with("the site's image limit is reached")
+}
+
+/// The sign-in for E-Hentai's or ExHentai's pages: the site's own, else the other's.
+pub fn eh_session(site: &str) -> Option<String> {
+    match std::env::var("PANDEH_TEST_SESSION") {
+        // Tests: a stand-in sign-in ("" none), never the one saved on this computer.
+        Ok(s) => (!s.is_empty()).then_some(s),
+        Err(_) => crate::net::session(site)
+            .or_else(|| crate::net::session(crate::ehentai::SITE))
+            .or_else(|| crate::net::session(crate::ehentai::EX_SITE)),
+    }
+}
+
 /// Download an E-Hentai/ExHentai gallery image by image: its page list, then each image
 /// page and the picture it shows (the resized one, as the viewer shows it), into a
 /// folder beside the downloads that is packed into an archive at the end. Pictures
@@ -1689,13 +1745,7 @@ fn fetch_images(
     let ex = prov.site() == crate::ehentai::EX_SITE;
     // ExHentai only with the sign-in; E-Hentai with it when there is one (for the image
     // limit), and past the content warning either way.
-    let session = match std::env::var("PANDEH_TEST_SESSION") {
-        // Tests: a stand-in sign-in ("" none), never the one saved on this computer.
-        Ok(s) => (!s.is_empty()).then_some(s),
-        Err(_) => crate::net::session(prov.site())
-            .or_else(|| crate::net::session(crate::ehentai::SITE))
-            .or_else(|| crate::net::session(crate::ehentai::EX_SITE)),
-    };
+    let session = eh_session(prov.site());
     if ex && !session.as_deref().is_some_and(|c| c.contains("igneous")) {
         return Err(Stop::Fail("ExHentai needs its sign-in (Settings → Lookup → Sign-in), or download it from E-Hentai".into()));
     }
@@ -1781,59 +1831,18 @@ fn fetch_images(
         ))
     })?;
     // The page list, page by page of the gallery (20 to 200 thumbnails each, as the account shows them).
-    let mut pages: Vec<crate::SitePage> = Vec::new();
-    let mut total = 0;
-    for p in 0.. {
-        let list_url = if p == 0 {
-            c.url.clone()
-        } else {
-            format!("{}?p={p}", c.url)
-        };
-        let page = get(&list_url)?;
-        let g = crate::ehentai::parse_gallery_pages(&page).map_err(|_| {
-            Stop::Fail(format!(
-                "the gallery page could not be read: \"{}\"",
-                crate::ehentai::page_text(&page, 160)
-            ))
-        })?;
-        total = g.total.max(total);
-        let before = pages.len();
-        for n in g.pages {
-            if !pages.iter().any(|h| h.page == n.page) {
-                pages.push(n);
-            }
-        }
-        if pages.len() as i64 >= total || pages.len() == before {
-            break;
-        }
+    let list_pages = |gallery: &str| page_list(gallery, &get, &wait);
+    let (pages, _) = list_pages(&c.url)?;
+    // A newer version of a copy here: the pages that copy has aren't fetched again.
+    reuse_pages(conn, id, url, &pages, &work, s, stop, &|old| {
         wait()?;
-    }
-    if pages.is_empty() {
-        return Err(Stop::Fail("the gallery page lists no pages".into()));
-    }
-    pages.sort_by_key(|p| p.page);
+        list_pages(old)
+    })?;
     over(&quota)?;
     // Saved as "<page>-<original name>" (the extension the picture came in): in order, and
     // recognisable on a retry.
-    let saved = |n: i64| -> Option<PathBuf> {
-        let prefix = format!("{n:04}-");
-        std::fs::read_dir(&work)
-            .ok()?
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| {
-                let f = p.file_name().and_then(|f| f.to_str()).unwrap_or("");
-                f.starts_with(&prefix) && !f.ends_with(".part")
-            })
-    };
-    let mut bytes: u64 = std::fs::read_dir(&work)
-        .map(|d| {
-            d.flatten()
-                .filter_map(|e| e.metadata().ok())
-                .map(|m| m.len())
-                .sum()
-        })
-        .unwrap_or(0);
+    // Listed once, not for each page: a big folder on a network share takes a while each time.
+    let (mut have, mut bytes) = pages_in(&work).map_err(io)?;
     let count = pages.len();
     let mut fetched = 0usize;
     let started = Instant::now();
@@ -1841,7 +1850,10 @@ fn fetch_images(
         if stop.load(Ordering::Relaxed) {
             return Err(Stop::Paused);
         }
-        let done = pages.iter().filter(|p| saved(p.page).is_some()).count();
+        if have.contains(&page.page) {
+            continue;
+        }
+        let done = pages.iter().filter(|p| have.contains(&p.page)).count();
         // Progress in bytes, the whole guessed from the pictures so far.
         let total_guess = if done > 0 {
             bytes * count as u64 / done as u64
@@ -1865,9 +1877,6 @@ fn fetch_images(
             "UPDATE downloads SET bytes_done=?2, bytes_total=?3 WHERE id=?1",
             params![id, bytes as i64, total_guess as i64],
         );
-        if saved(page.page).is_some() {
-            continue;
-        }
         over(&quota)?;
         wait()?;
         let viewer = get(&format!(
@@ -1955,6 +1964,7 @@ fn fetch_images(
         // A picture here is taken as finished on a retry: so it is, power cut or not.
         pandeh_core::platform::sync_file(&part).map_err(io)?;
         pandeh_core::platform::rename_with_retry(&part, &file).map_err(io)?;
+        have.insert(page.page);
         bytes += data.len() as u64;
         fetched += 1;
         fetched_here.set(fetched);
@@ -1988,9 +1998,33 @@ fn fetch_images(
         "UPDATE downloads SET bytes_done=?2, bytes_total=?2 WHERE id=?1",
         params![id, bytes as i64],
     );
+    // One taken away meanwhile would be missing from the archive.
+    let (have, _) = pages_in(&work).map_err(io)?;
+    if let Some(p) = pages.iter().find(|p| !have.contains(&p.page)) {
+        return Err(Stop::Retry(format!(
+            "page {} is no longer in the download's folder",
+            p.page
+        )));
+    }
     let done_name = final_name(conn, id, url, name, None);
     pack_images((conn, id, url), &work, &s.dir, &done_name, s.cbz)
         .map_err(|e| Stop::Retry(format!("packing the pictures: {e:#}")))
+}
+
+/// The pages an image download's folder holds, and their size in bytes. Not one cut short
+/// (`.part`): that is fetched again.
+fn pages_in(work: &Path) -> std::io::Result<(std::collections::HashSet<i64>, u64)> {
+    let (mut have, mut bytes) = (std::collections::HashSet::new(), 0);
+    for e in std::fs::read_dir(work)? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let page = name.split_once('-').and_then(|(n, _)| n.parse().ok());
+        if let Some(n) = page.filter(|_| !name.ends_with(".part")) {
+            have.insert(n);
+            bytes += e.metadata().map_or(0, |m| m.len());
+        }
+    }
+    Ok((have, bytes))
 }
 
 /// Koakuma: its download page lists each picture with its link and size (the site's
@@ -2124,6 +2158,286 @@ fn fetch_listed(
     let done_name = final_name(conn, id, url, name, None);
     pack_images((conn, id, url), &work, &s.dir, &done_name, s.cbz)
         .map_err(|e| Stop::Retry(format!("packing the pictures: {e:#}")))
+}
+
+/// Every page of a gallery as its site pages list them, and how many it says there are.
+/// `get` reads a page, `wait` keeps the pace between two.
+pub(crate) fn page_list(
+    gallery: &str,
+    get: &dyn Fn(&str) -> std::result::Result<String, Stop>,
+    wait: &dyn Fn() -> std::result::Result<(), Stop>,
+) -> std::result::Result<(Vec<crate::SitePage>, i64), Stop> {
+    let mut pages: Vec<crate::SitePage> = Vec::new();
+    let mut total = 0;
+    for p in 0.. {
+        let list_url = if p == 0 {
+            gallery.to_string()
+        } else {
+            format!("{gallery}?p={p}")
+        };
+        let page = get(&list_url)?;
+        let g = crate::ehentai::parse_gallery_pages(&page).map_err(|_| {
+            Stop::Fail(format!(
+                "the gallery page could not be read: \"{}\"",
+                crate::ehentai::page_text(&page, 160)
+            ))
+        })?;
+        total = g.total.max(total);
+        let before = pages.len();
+        for n in g.pages {
+            if !pages.iter().any(|h| h.page == n.page) {
+                pages.push(n);
+            }
+        }
+        if pages.len() as i64 >= total || pages.len() == before {
+            break;
+        }
+        wait()?;
+    }
+    if pages.is_empty() {
+        return Err(Stop::Fail("the gallery page lists no pages".into()));
+    }
+    pages.sort_by_key(|p| p.page);
+    Ok((pages, total))
+}
+
+/// A page of the site's list by what its file is called in an archive, for telling which
+/// page of an earlier image download is which.
+fn page_stem(name: &str) -> String {
+    let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    safe_name(file.rsplit_once('.').map_or(file, |(s, _)| s)).to_lowercase()
+}
+
+/// A site gallery's page list, by its link (`page_list`).
+type ListPages<'a> = &'a dyn Fn(&str) -> std::result::Result<(Vec<crate::SitePage>, i64), Stop>;
+
+/// The copy here that a newer version is compared with. Only ever read.
+struct CopyHere {
+    root: PathBuf,
+    rel: String,
+    kind: i64,
+    pages: Vec<pandeh_core::query::PageRow>,
+    /// Which picture each page of an earlier image download is, by its name.
+    resized: HashMap<String, String>,
+}
+
+impl CopyHere {
+    /// The copy `gallery_id`, for comparing with `url`, a newer version of it. The site's page
+    /// list says which picture each page is (its original file's SHA-1), so:
+    /// - a page here that is that very file is the same one, whatever it is called;
+    /// - a copy PandEH downloaded image by image holds the site's resized pictures, which no
+    ///   list names. The older version's own list says which page each was (`list`). Not when
+    ///   original files are asked for: a resized picture is then no page of it.
+    fn open(
+        conn: &Connection,
+        gallery_id: i64,
+        url: &str,
+        originals: bool,
+        list: ListPages,
+    ) -> std::result::Result<Option<CopyHere>, Stop> {
+        use pandeh_core::rusqlite;
+        let here: rusqlite::Result<(String, String, i64)> = conn.query_row(
+            &format!(
+                "SELECT {}, g.path, g.kind FROM galleries g JOIN roots r ON r.id=g.root_id WHERE g.id=?1",
+                pandeh_core::db::ROOT_PATH
+            ),
+            [gallery_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        );
+        let (Ok((root, rel, kind)), Ok(pages)) =
+            (here, pandeh_core::query::pages(conn, gallery_id))
+        else {
+            return Ok(None);
+        };
+        let mut copy = CopyHere {
+            root: root.into(),
+            rel,
+            kind,
+            pages,
+            resized: HashMap::new(),
+        };
+        let by_images =
+            pandeh_core::internal::has(conn, gallery_id, pandeh_core::internal::IMAGE_DOWNLOAD)
+                .unwrap_or(false);
+        if !by_images || originals {
+            return Ok(Some(copy));
+        }
+        let newest = pandeh_core::chain::gallery_ids(url).map_or(0, |g| g.0);
+        let old = pandeh_core::db::sources(conn, gallery_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(u, _)| Some((pandeh_core::chain::gallery_ids(&u)?.0, u)))
+            .filter(|(n, _)| *n < newest)
+            .max();
+        let read = match old {
+            Some((_, u)) => match list(&u) {
+                Ok(l) => Some(l),
+                // The older version's page is gone, say: nothing is known of them then.
+                Err(Stop::Retry(_)) => None,
+                Err(Stop::Fail(why)) if !is_refusal(&why) => None,
+                Err(e) => return Err(e),
+            },
+            None => None,
+        };
+        if let Some((old, total)) = read {
+            let names: std::collections::HashSet<String> =
+                old.iter().map(|p| page_stem(&p.name)).collect();
+            // The whole of it, each page with a name of its own: else no telling which is which.
+            if old.len() == copy.pages.len()
+                && old.len() as i64 == total
+                && names.len() == old.len()
+            {
+                copy.resized = old
+                    .into_iter()
+                    .map(|p| (page_stem(&p.name), p.code))
+                    .collect();
+            }
+        }
+        Ok(Some(copy))
+    }
+
+    /// A page's file. None when it can't be read or is no picture; an error when nothing here
+    /// can be, as when a network drive is away: then its pages aren't missing.
+    fn read(&self, name: &str) -> std::result::Result<Option<Vec<u8>>, Stop> {
+        let src = pandeh_core::io::PageSource::new(&self.root, &self.rel, self.kind, name);
+        match pandeh_core::io::read_page(&src) {
+            Ok(b) => Ok(pandeh_core::formats::sniff(&b).is_some().then_some(b)),
+            Err(_) if self.root.is_dir() => Ok(None),
+            Err(_) => Err(Stop::Retry(format!(
+                "the library folder {} can't be reached",
+                self.root.display()
+            ))),
+        }
+    }
+}
+
+/// Image by image is for a newer version with at most this part of its pages new.
+const FEW_NEW: f64 = 0.25;
+
+/// Whether only a few pages of `url`, a newer version, are not in the copy `gallery_id` here.
+/// Reads no more of the copy than it takes to tell, as long as `go_on`.
+pub(crate) fn few_new(
+    conn: &Connection,
+    gallery_id: i64,
+    url: &str,
+    originals: bool,
+    list: ListPages,
+    go_on: &dyn Fn() -> bool,
+) -> std::result::Result<bool, Stop> {
+    let (pages, _) = list(url)?;
+    let Some(copy) = CopyHere::open(conn, gallery_id, url, originals, list)? else {
+        return Err(Stop::Fail("the copy here is gone".into()));
+    };
+    // How many of its pages each picture is.
+    let mut wanted: HashMap<&str, usize> = HashMap::new();
+    for p in &pages {
+        *wanted.entry(p.code.as_str()).or_default() += 1;
+    }
+    let need = pages.len() - (pages.len() as f64 * FEW_NEW) as usize;
+    // The most pages one file here can be: a picture used twice is one file, or two.
+    let most = wanted.values().copied().max().unwrap_or(1);
+    let mut found = 0;
+    for (i, p) in copy.pages.iter().enumerate() {
+        if found >= need || found + (copy.pages.len() - i) * most < need {
+            break;
+        }
+        if !go_on() {
+            return Err(Stop::Paused);
+        }
+        let known = copy.resized.get(&page_stem(&p.filename));
+        found += match known.and_then(|c| wanted.remove(c.as_str())) {
+            Some(n) => n,
+            None => match copy.read(&p.filename)? {
+                Some(b) => wanted
+                    .remove(&pandeh_core::filehash::sha1_hex(&b)[..10])
+                    .unwrap_or(0),
+                None => 0,
+            },
+        };
+    }
+    Ok(found >= need)
+}
+
+/// For a newer version of a gallery here, put the pages the copy here already has into
+/// `work` (see CopyHere), so that only the rest are fetched. Anything unclear is fetched as
+/// usual.
+#[allow(clippy::too_many_arguments)]
+fn reuse_pages(
+    conn: &Connection,
+    id: i64,
+    url: &str,
+    pages: &[crate::SitePage],
+    work: &Path,
+    s: &Settings,
+    stop: &AtomicBool,
+    list: ListPages,
+) -> std::result::Result<(), Stop> {
+    // Once: a retry has them in the folder already.
+    let looked = work.join("looked");
+    if looked.exists() {
+        return Ok(());
+    }
+    let parent = conn
+        .query_row("SELECT data FROM downloads WHERE id=?1", [id], |r| {
+            r.get::<_, String>(0)
+        })
+        .ok()
+        .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
+        .and_then(|v| v["parent"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    let Ok(Some(crate::companion::Known::OlderVersion { gallery_id, folder })) =
+        crate::companion::known(conn, url, &parent)
+    else {
+        return Ok(());
+    };
+    let Some(copy) = CopyHere::open(conn, gallery_id, url, s.image_originals, list)? else {
+        return Ok(());
+    };
+    let mut taken = 0;
+    for p in &copy.pages {
+        if stop.load(Ordering::Relaxed) {
+            return Err(Stop::Paused);
+        }
+        let Some(bytes) = copy.read(&p.filename)? else {
+            continue;
+        };
+        let sha = pandeh_core::filehash::sha1_hex(&bytes);
+        let code = match pages.iter().any(|x| x.code == sha[..10]) {
+            true => sha[..10].to_string(),
+            false => match copy.resized.get(&page_stem(&p.filename)) {
+                Some(c) => c.clone(),
+                None => continue,
+            },
+        };
+        let ext = p
+            .filename
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .filter(|e| e.len() <= 4 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .unwrap_or_else(|| "jpg".into());
+        for x in pages.iter().filter(|x| x.code == code) {
+            let stem = x.name.rsplit_once('.').map_or(x.name.as_str(), |(s, _)| s);
+            let file = work.join(format!("{:04}-{}.{ext}", x.page, safe_name(stem)));
+            if file.exists() {
+                continue;
+            }
+            let part = PathBuf::from(format!("{}.part", file.display()));
+            let io = |e: std::io::Error| Stop::Retry(e.to_string());
+            std::fs::write(&part, &bytes).map_err(io)?;
+            pandeh_core::platform::sync_file(&part).map_err(io)?;
+            pandeh_core::platform::rename_with_retry(&part, &file).map_err(io)?;
+            taken += 1;
+        }
+    }
+    let _ = std::fs::write(&looked, b"");
+    L::info(
+        "download",
+        format!(
+            "{taken} of {} pages are in {folder} already; fetching the rest",
+            pages.len()
+        ),
+    );
+    Ok(())
 }
 
 /// Pack a downloaded gallery's pictures into a stored archive under its own name (never
@@ -2261,6 +2575,29 @@ pub fn unlinked(conn: &Connection) -> Result<Vec<(i64, String, String)>> {
     Ok(rows.collect::<pandeh_core::rusqlite::Result<_>>()?)
 }
 
+/// A note is written when a download is queued ("A newer version of X, which is in your
+/// library"). Done since: it says what became of that copy. How many were changed.
+pub fn settle_notes(conn: &Connection) -> Result<usize> {
+    // X was queued for deletion by this download.
+    let replaced = conn.execute(
+        "UPDATE downloads SET note='Replaced ' || g.folder_name || ', which went to the delete queue'
+           FROM galleries g JOIN delete_queue q ON q.gallery_id=g.id AND q.reason=?1
+          WHERE downloads.state='done' AND downloads.note IN
+                ('A newer version of ' || g.folder_name || ', which is in your library',
+                 'Already in your library: ' || g.folder_name)",
+        [pandeh_core::trash::reason::NEWER_DOWNLOAD],
+    )?;
+    // X has been deleted since.
+    let gone = conn.execute(
+        "UPDATE downloads SET note=replace(note, ', which is in your library', ', which is no longer in your library')
+          WHERE state='done' AND note LIKE 'A newer version of %, which is in your library'
+            AND NOT EXISTS(SELECT 1 FROM galleries g WHERE g.missing=0
+                           AND downloads.note='A newer version of ' || g.folder_name || ', which is in your library')",
+        [],
+    )?;
+    Ok(replaced + gone)
+}
+
 pub fn mark_linked(conn: &Connection, id: i64) -> Result<()> {
     conn.execute("UPDATE downloads SET linked=1 WHERE id=?1", [id])
         .context("marking a download linked")?;
@@ -2270,6 +2607,61 @@ pub fn mark_linked(conn: &Connection, id: i64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finished_downloads_note_says_what_became_of_the_older_copy() {
+        let conn = pandeh_core::db::open_in_memory().unwrap();
+        pandeh_core::db::add_root(&conn, "l", "L", pandeh_core::db::RootRole::Library).unwrap();
+        for (i, name) in ["Old.zip", "Kept.zip"].iter().enumerate() {
+            conn.execute(
+                "INSERT INTO galleries(id, root_id, path, kind, folder_name, display_title, fingerprint, page_count, size_bytes, mtime, added_at)
+                 VALUES (?1, (SELECT id FROM roots), ?2, 1, ?2, ?2, ?2, 1, 1, 1, 1)",
+                params![i as i64 + 1, name],
+            )
+            .unwrap();
+        }
+        let known = |folder: &str| {
+            crate::companion::Known::OlderVersion {
+                gallery_id: 1,
+                folder: folder.into(),
+            }
+            .describe()
+        };
+        let rows = [
+            ("done", "Old.zip"),
+            ("done", "Kept.zip"),
+            ("done", "Gone.zip"),
+            ("queued", "Old.zip"),
+        ];
+        for (state, folder) in rows {
+            conn.execute(
+                "INSERT INTO downloads(url, name, state, note, added_at) VALUES (?1, 'G', ?2, ?3, 0)",
+                params![format!("https://a.example/{state}/{folder}"), state, known(folder)],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO delete_queue(gallery_id, added_at, reason) VALUES (1, 0, ?1)",
+            [pandeh_core::trash::reason::NEWER_DOWNLOAD],
+        )
+        .unwrap();
+        assert_eq!(settle_notes(&conn).unwrap(), 2);
+        assert_eq!(settle_notes(&conn).unwrap(), 0);
+        let notes: Vec<String> = conn
+            .prepare("SELECT note FROM downloads ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(notes[0], "Replaced Old.zip, which went to the delete queue");
+        assert_eq!(notes[1], known("Kept.zip"));
+        assert_eq!(
+            notes[2],
+            "A newer version of Gone.zip, which is no longer in your library"
+        );
+        assert_eq!(notes[3], known("Old.zip"));
+    }
 
     #[test]
     fn a_download_stopped_just_before_it_was_marked_done_is_not_fetched_again() {

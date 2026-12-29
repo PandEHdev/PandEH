@@ -177,7 +177,12 @@ impl App {
             .unwrap_or_default();
         for (k, v) in settings {
             // Which galleries newer versions were asked for is no part of a problem.
-            if secret(&k) || k.starts_with("newer_for:") {
+            if secret(&k)
+                || k.starts_with("newer_for:")
+                || k.starts_with("newer_auto:")
+                || k == "newer_gp"
+                || k == "newer_archives"
+            {
                 continue;
             }
             if scrub {

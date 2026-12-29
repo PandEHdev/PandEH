@@ -199,4 +199,56 @@ fn versions_read_from_a_sites_pages_replace_to_the_newest_copy_here() {
         pandeh_core::internal::set(&conn, id, pandeh_core::internal::HIDDEN, false).unwrap();
     }
     assert_eq!(chain::superseded(&conn).unwrap(), [(v1, v2)]);
+    // Updates off for the older one: it isn't replaced by itself.
+    chain::set_updates(&conn, v1, false).unwrap();
+    assert!(chain::superseded(&conn).unwrap().is_empty());
+    chain::set_updates(&conn, v1, true).unwrap();
+    assert_eq!(chain::superseded(&conn).unwrap(), [(v1, v2)]);
+}
+
+#[test]
+fn a_gallery_with_updates_off_is_left_as_it_is() {
+    use pandeh_core::internal::{self, NEWER_VERSION};
+    let tmp = tempfile::tempdir().unwrap();
+    let conn = db::open(&tmp.path().join("index.db")).unwrap();
+    let root = db::add_root(
+        &conn,
+        "Library",
+        &tmp.path().to_string_lossy(),
+        db::RootRole::Library,
+    )
+    .unwrap();
+    let url = |n: i64| format!("https://exhentai.org/g/{n}/abc{n}/");
+    let (a, b, c) = (
+        gallery(&conn, root, "[C] Harbor Lights"),
+        gallery(&conn, root, "[C] Paper Boats"),
+        gallery(&conn, root, "[C] Paper Boats old"),
+    );
+    chain::record(&conn, a, 10, 10, 90, &url(90), 1).unwrap();
+    chain::record(&conn, b, 30, 20, 80, &url(80), 1).unwrap();
+    chain::record(&conn, c, 20, 20, 80, &url(80), 1).unwrap();
+    let marked = |id: i64| internal::has(&conn, id, NEWER_VERSION).unwrap();
+    let waiting = || -> Vec<i64> {
+        let list = chain::waiting(&conn).unwrap();
+        list.iter().map(|w| w.gallery_id).collect()
+    };
+    assert!(marked(a) && marked(b));
+    assert_eq!(waiting(), [a, b]);
+    // Its older copy isn't updated instead.
+    chain::set_updates(&conn, b, false).unwrap();
+    assert!(!marked(b));
+    assert_eq!(waiting(), [a]);
+    // The update check finds a newer one still, and the lookup matches it again: no marker,
+    // though the details still know the newest.
+    chain::record(&conn, b, 30, 20, 95, &url(95), 2).unwrap();
+    chain::recompute_all(&conn).unwrap();
+    internal::matched(&conn, b, 500).unwrap();
+    assert!(!marked(b));
+    assert_eq!(waiting(), [a]);
+    let place = chain::place(&conn, b).unwrap().unwrap();
+    assert_eq!(place.newest_on_site, Some(url(95)));
+    // On again: as before.
+    chain::set_updates(&conn, b, true).unwrap();
+    assert!(marked(b));
+    assert_eq!(waiting(), [b, a]);
 }

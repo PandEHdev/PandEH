@@ -119,6 +119,7 @@ impl Sent {
         });
         let id = site.map(|(_, c)| c.id).unwrap_or_default();
         Metadata {
+            posted: None,
             id,
             title: self.title.clone(),
             title_jpn: self.title_jpn.clone(),
@@ -1350,15 +1351,16 @@ fn handle(
             let (Some((from, _)), Some((to, _))) = (ids("url"), ids("newest")) else {
                 return json("400 Bad Request", json!({"error": "not a gallery link"}));
             };
-            let Some((id, _)) = wanted_for(conn, from)?.filter(|_| to > from) else {
+            let asked = wanted_for(conn, from)?.filter(|_| to > from);
+            let Some(w) = asked.and_then(|_| Wanted::read(conn, from)) else {
                 return json(
                     "409 Conflict",
                     json!({"error": "that gallery was not asked for"}),
                 );
             };
-            want_newer(
+            want_newer_for(
                 conn,
-                id,
+                &w.copies,
                 body["newest"].as_str().unwrap_or(""),
                 pandeh_core::now_ms(),
             )?;
@@ -2316,7 +2318,8 @@ pub fn known(conn: &Connection, url: &str, parent: &str) -> Result<Option<Known>
 }
 
 /// Settings "newer_for:<site number>": "<gallery id> <when, ms> <1 until its page opened>",
-/// for each newest version asked for from the copy here it replaces.
+/// for each newest version asked for from the copy here it replaces, and after that the ids
+/// of the other copies it is to replace too.
 const WANTED: &str = "newer_for:";
 /// The page opens right after the click: later, opening it is just browsing.
 const WANTED_OPENS_MS: i64 = 5 * 60_000;
@@ -2325,6 +2328,21 @@ const WANTED_OPENS_MS: i64 = 5 * 60_000;
 /// `gallery_id`. Its page, opened in the browser now, goes on to its archive choices, and
 /// once downloaded it takes over from that copy, however many versions lie between.
 pub fn want_newer(conn: &Connection, gallery_id: i64, url: &str, now_ms: i64) -> Result<()> {
+    wanted(conn, &[gallery_id], url, now_ms, true)
+}
+
+/// The same for several copies compared (Dupe Checker → Newer versions), the nearest to it
+/// first: it replaces all of them, also those linked to nothing or with updates turned off.
+pub fn want_newer_for(conn: &Connection, copies: &[i64], url: &str, now_ms: i64) -> Result<()> {
+    wanted(conn, copies, url, now_ms, true)
+}
+
+/// The same for one PandEH downloads itself: opening its page in the browser is just browsing.
+pub(crate) fn replaces(conn: &Connection, gallery_id: i64, url: &str, now_ms: i64) -> Result<()> {
+    wanted(conn, &[gallery_id], url, now_ms, false)
+}
+
+fn wanted(conn: &Connection, copies: &[i64], url: &str, now_ms: i64, opens: bool) -> Result<()> {
     let Some((n, _)) = pandeh_core::chain::gallery_ids(url) else {
         anyhow::bail!("not an E-Hentai or ExHentai gallery link")
     };
@@ -2336,7 +2354,7 @@ pub fn want_newer(conn: &Connection, gallery_id: i64, url: &str, now_ms: i64) ->
         let rows: Vec<_> = rows.collect::<pandeh_core::rusqlite::Result<_>>()?;
         rows.into_iter()
             .filter(|(_, v)| {
-                parse_wanted(v).is_none_or(|w| w.1 < now_ms - PENDING_DAYS * 86_400_000)
+                Wanted::parse(v).is_none_or(|w| w.at < now_ms - PENDING_DAYS * 86_400_000)
             })
             .map(|(k, _)| k)
             .collect()
@@ -2344,46 +2362,96 @@ pub fn want_newer(conn: &Connection, gallery_id: i64, url: &str, now_ms: i64) ->
     for key in old {
         conn.execute("DELETE FROM settings WHERE key=?1", [key])?;
     }
-    pandeh_core::db::set_setting(
-        conn,
-        &format!("{WANTED}{n}"),
-        &format!("{gallery_id} {now_ms} 1"),
-    )
+    // Asked for from several copies before, and now from one: it still replaces them all.
+    let mut copies = copies.to_vec();
+    if let Some(w) = Wanted::read(conn, n) {
+        if w.copies.len() > 1 {
+            copies.extend(
+                w.copies
+                    .iter()
+                    .filter(|id| !copies.contains(id))
+                    .copied()
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
+    Wanted {
+        copies,
+        at: now_ms,
+        opens,
+    }
+    .save(conn, n)
 }
 
-fn parse_wanted(v: &str) -> Option<(i64, i64, bool)> {
-    let mut p = v.split(' ');
-    Some((
-        p.next()?.parse().ok()?,
-        p.next()?.parse().ok()?,
-        p.next()? == "1",
-    ))
+/// A newest version asked for (WANTED).
+struct Wanted {
+    /// The copies here it is to replace. More than one: the user picked them out.
+    copies: Vec<i64>,
+    at: i64,
+    /// Its page wasn't opened yet.
+    opens: bool,
+}
+
+impl Wanted {
+    fn parse(v: &str) -> Option<Wanted> {
+        let mut p = v.split(' ');
+        let id = p.next()?.parse().ok()?;
+        let (at, opens) = (p.next()?.parse().ok()?, p.next()? == "1");
+        let copies = std::iter::once(id).chain(p.filter_map(|n| n.parse().ok()));
+        Some(Wanted {
+            copies: copies.collect(),
+            at,
+            opens,
+        })
+    }
+
+    fn read(conn: &Connection, number: i64) -> Option<Wanted> {
+        Wanted::parse(&pandeh_core::db::get_setting(
+            conn,
+            &format!("{WANTED}{number}"),
+        )?)
+    }
+
+    fn save(&self, conn: &Connection, number: i64) -> Result<()> {
+        let Some((first, more)) = self.copies.split_first() else {
+            anyhow::bail!("no copy to replace")
+        };
+        let mut v = format!("{first} {} {}", self.at, self.opens as u8);
+        for id in more {
+            v += &format!(" {id}");
+        }
+        pandeh_core::db::set_setting(conn, &format!("{WANTED}{number}"), &v)
+    }
 }
 
 /// The copy here that site gallery `number` was asked for to replace: (id, folder name). Only
-/// while it is still here and linked to an older version (a lower number).
+/// while it is still here and linked to an older version (a lower number); of several, the
+/// first that is.
 fn wanted_for(conn: &Connection, number: i64) -> Result<Option<(i64, String)>> {
-    let Some((id, ..)) = pandeh_core::db::get_setting(conn, &format!("{WANTED}{number}"))
-        .as_deref()
-        .and_then(parse_wanted)
-    else {
+    let Some(w) = Wanted::read(conn, number) else {
         return Ok(None);
     };
-    let older = pandeh_core::db::sources(conn, id)?
-        .iter()
-        .filter_map(|(u, _)| pandeh_core::chain::gallery_ids(u))
-        .any(|(n, _)| n < number);
-    if !older {
-        return Ok(None);
+    for id in w.copies {
+        let older = pandeh_core::db::sources(conn, id)?
+            .iter()
+            .filter_map(|(u, _)| pandeh_core::chain::gallery_ids(u))
+            .any(|(n, _)| n < number);
+        if !older {
+            continue;
+        }
+        let found = conn
+            .query_row(
+                "SELECT id, folder_name FROM galleries WHERE id=?1 AND missing=0
+                    AND id NOT IN (SELECT gallery_id FROM delete_queue)",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if found.is_some() {
+            return Ok(found);
+        }
     }
-    Ok(conn
-        .query_row(
-            "SELECT id, folder_name FROM galleries WHERE id=?1 AND missing=0
-                AND id NOT IN (SELECT gallery_id FROM delete_queue)",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?)
+    Ok(None)
 }
 
 /// Whether the gallery page just opened is one asked for a moment ago, to go on to its
@@ -2392,15 +2460,12 @@ fn opens_wanted(conn: &Connection, url: &str, now_ms: i64) -> Result<bool> {
     let Some((n, _)) = pandeh_core::chain::gallery_ids(url) else {
         return Ok(false);
     };
-    let key = format!("{WANTED}{n}");
-    let Some((id, at, true)) = pandeh_core::db::get_setting(conn, &key)
-        .as_deref()
-        .and_then(parse_wanted)
-    else {
+    let Some(mut w) = Wanted::read(conn, n).filter(|w| w.opens) else {
         return Ok(false);
     };
-    pandeh_core::db::set_setting(conn, &key, &format!("{id} {at} 0"))?;
-    Ok(now_ms - at < WANTED_OPENS_MS)
+    w.opens = false;
+    w.save(conn, n)?;
+    Ok(now_ms - w.at < WANTED_OPENS_MS)
 }
 
 /// Tagsets exported from My Tags in the browser, until PandEH's window takes them.
@@ -2488,7 +2553,8 @@ pub fn newer_versions(conn: &Connection, gallery_id: i64, newer: &[&str]) -> Res
 /// over in Tools → Delete queue (nothing is removed here). Each is one Undo entry, which
 /// takes the carry-over back and the older copy off the queue. Older means the page's
 /// "Parent:" (`parent`, the version it replaces), and older versions in its chain when
-/// that is known already. Returns their folder names.
+/// that is known already. One with updates turned off is left as it is, unless it is one of
+/// several copies the user asked this version for. Returns their folder names.
 pub fn mark_replaced(
     conn: &Connection,
     gallery_id: i64,
@@ -2521,7 +2587,15 @@ pub fn mark_replaced(
         .filter_map(|(u, _)| pandeh_core::chain::gallery_ids(u))
         .map(|(n, _)| n)
         .collect();
+    let mut picked: Vec<i64> = Vec::new();
     for n in &numbers {
+        // Asked for from several copies compared: all of them, whatever they are linked to.
+        if wanted_for(conn, *n)?.is_some() {
+            let copies = Wanted::read(conn, *n).map_or(Vec::new(), |w| w.copies);
+            if copies.len() > 1 {
+                picked.extend(copies.into_iter().filter(|id| *id != gallery_id));
+            }
+        }
         let Some(asked) = wanted_for(conn, *n)?.filter(|(id, _)| *id != gallery_id) else {
             continue;
         };
@@ -2548,14 +2622,47 @@ pub fn mark_replaced(
             old.push(row);
         }
     }
+    // In the order given: where two have something of yours that only one can pass on (a
+    // rating, an edited title), the first one's is kept.
+    for id in picked.iter().rev() {
+        let row = conn
+            .query_row(
+                "SELECT id, folder_name FROM galleries WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some(row) = row {
+            old.retain(|o| o.0 != *id);
+            old.insert(0, row);
+        }
+    }
     let mut marked = Vec::new();
     for (id, folder) in old {
+        // Gone from disk already: what is yours on it moves, and it is forgotten.
+        let missing: bool =
+            conn.query_row("SELECT missing<>0 FROM galleries WHERE id=?1", [id], |r| {
+                r.get(0)
+            })?;
+        if missing && picked.contains(&id) {
+            pandeh_core::versions::use_instead(
+                conn,
+                id,
+                gallery_id,
+                pandeh_core::trash::reason::NEWER_DOWNLOAD,
+                "Newer version downloaded, yours carried over",
+            )?;
+            continue;
+        }
         let queued_already: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM delete_queue WHERE gallery_id=?1)",
             [id],
             |r| r.get(0),
         )?;
-        if queued_already {
+        if queued_already
+            || !picked.contains(&id)
+                && pandeh_core::internal::has(conn, id, pandeh_core::internal::UPDATES_OFF)?
+        {
             continue;
         }
         let done = pandeh_core::versions::carry_over(conn, id, gallery_id)?;

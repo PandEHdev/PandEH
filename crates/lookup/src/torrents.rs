@@ -392,7 +392,7 @@ pub fn match_downloads(conn: &Connection, feed: Option<&Path>, now_ms: i64) -> R
                 .replace('_', "\\_")
         );
         let found: Vec<(i64, String, String)> = {
-            let mut st = conn.prepare("SELECT g.id, r.path, g.path FROM galleries g JOIN roots r ON r.id=g.root_id WHERE g.missing=0 AND g.path LIKE ?1 ESCAPE '\\'")?;
+            let mut st = conn.prepare(&format!("SELECT g.id, {}, g.path FROM galleries g JOIN roots r ON r.id=g.root_id WHERE g.missing=0 AND g.path LIKE ?1 ESCAPE '\\'", pandeh_core::db::ROOT_PATH))?;
             let rows = st.query_map([like], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             rows.collect::<pandeh_core::rusqlite::Result<_>>()?
         };

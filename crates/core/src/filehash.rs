@@ -12,12 +12,21 @@ pub fn sha1_hex(bytes: &[u8]) -> String {
     sha1_smol::Sha1::from(bytes).digest().to_string()
 }
 
+/// Lowercase hex SHA-256 of some bytes: what a program downloaded is checked by.
+pub fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// The fingerprint of a gallery's first page, read from its file as stored.
 /// None when it has no pages or its folder or archive cannot be read right now.
 pub fn cover_sha1(conn: &Connection, gallery_id: i64) -> Result<Option<String>> {
     let found: Option<(String, String, i64)> = conn
         .query_row(
-            "SELECT r.path, g.path, g.kind FROM galleries g JOIN roots r ON r.id=g.root_id WHERE g.id=?1",
+            &format!("SELECT {}, g.path, g.kind FROM galleries g JOIN roots r ON r.id=g.root_id WHERE g.id=?1", crate::db::ROOT_PATH),
             [gallery_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -43,7 +52,7 @@ pub fn page_sha1s(
 ) -> Result<Option<Vec<(String, Option<String>)>>> {
     let found: Option<(String, String, i64)> = conn
         .query_row(
-            "SELECT r.path, g.path, g.kind FROM galleries g JOIN roots r ON r.id=g.root_id WHERE g.id=?1",
+            &format!("SELECT {}, g.path, g.kind FROM galleries g JOIN roots r ON r.id=g.root_id WHERE g.id=?1", crate::db::ROOT_PATH),
             [gallery_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )

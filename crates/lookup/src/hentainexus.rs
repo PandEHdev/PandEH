@@ -298,6 +298,7 @@ pub fn parse_gallery(html: &str, id: &str) -> Result<Metadata, Failure> {
         .and_then(|img| attr(&img[..img.find('>').unwrap_or(img.len())], "src"))
         .unwrap_or_default();
     Ok(Metadata {
+        posted: None,
         id: id.to_string(),
         title,
         title_jpn: String::new(),

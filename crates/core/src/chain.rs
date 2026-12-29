@@ -87,6 +87,37 @@ pub fn recompute(conn: &Connection, first: i64) -> Result<()> {
     Ok(())
 }
 
+/// Turn updates off for a gallery, or on again: its newer-version marker goes, or comes back
+/// when the site has one.
+pub fn set_updates(conn: &Connection, gallery_id: i64, on: bool) -> Result<()> {
+    internal::set(conn, gallery_id, internal::UPDATES_OFF, !on)?;
+    if !on {
+        return internal::set(conn, gallery_id, internal::NEWER_VERSION, false);
+    }
+    let first: Option<i64> = conn
+        .query_row(
+            "SELECT first_gid FROM gallery_chain WHERE gallery_id=?1",
+            [gallery_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match first {
+        Some(first) => recompute(conn, first),
+        // Its versions weren't read: by the page counts, as when it was matched.
+        None => {
+            let more: bool = conn.query_row(
+                "SELECT page_count>0 AND site_pages>page_count FROM galleries WHERE id=?1",
+                [gallery_id],
+                |r| r.get(0),
+            )?;
+            if more {
+                internal::set(conn, gallery_id, internal::NEWER_VERSION, true)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Mark every chain again (after a scan: copies may have been deleted or come back).
 pub fn recompute_all(conn: &Connection) -> Result<usize> {
     let firsts: Vec<i64> = {
@@ -154,6 +185,26 @@ pub fn place(conn: &Connection, gallery_id: i64) -> Result<Option<Place>> {
     Ok(Some(place))
 }
 
+/// The version on the site that would replace all of these copies: `newest`, and `older` ones
+/// it replaces itself (Dupe Checker → Newer versions). None when the site has none newer than
+/// `newest`, or that isn't known: an older copy may be linked to another gallery altogether,
+/// so what it says counts only when `newest` is linked to none.
+pub fn newer_than_all(conn: &Connection, newest: i64, older: &[i64]) -> Result<Option<String>> {
+    if let Some(p) = place(conn, newest)? {
+        return Ok(p.newest_on_site);
+    }
+    let linked = crate::db::sources(conn, newest)?;
+    if linked.iter().any(|(u, _)| gallery_ids(u).is_some()) {
+        return Ok(None);
+    }
+    for id in older {
+        if let Some(url) = place(conn, *id)?.and_then(|p| p.newest_on_site) {
+            return Ok(Some(url));
+        }
+    }
+    Ok(None)
+}
+
 /// What the site says of two copies here: versions of one gallery (the same first
 /// version), and which of the two it has as the newer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +237,52 @@ pub fn pair(conn: &Connection, a: i64, b: i64) -> Result<Option<Pair>> {
         std::cmp::Ordering::Greater => Pair::ANewer,
         std::cmp::Ordering::Equal => Pair::Same,
     }))
+}
+
+/// What the site says of two copies here whose pages say that one is an older version of the
+/// other (versions::find).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Says {
+    /// Linked to an older and a newer version of one gallery.
+    Versions,
+    /// Both linked to the same gallery: the smaller is an older download of it.
+    SameGallery,
+    /// The newer one's gallery replaced earlier versions on the site, and the older copy is
+    /// linked to nothing (a replaced gallery no longer comes up in the site's search).
+    HasEarlier,
+    /// Versions of one gallery, but the copy with fewer pages is linked to the newer one.
+    OtherWay,
+}
+
+impl Says {
+    /// The site bears out that one is an older version of the other.
+    pub fn agrees(self) -> bool {
+        self != Says::OtherWay
+    }
+}
+
+pub fn says(conn: &Connection, older: i64, newer: i64) -> Result<Option<Says>> {
+    match pair(conn, older, newer)? {
+        Some(Pair::BNewer) => return Ok(Some(Says::Versions)),
+        Some(Pair::Same) => return Ok(Some(Says::SameGallery)),
+        Some(Pair::ANewer) => return Ok(Some(Says::OtherWay)),
+        None => {}
+    }
+    // Read from the site's pages (Koakuma's).
+    let linked: bool = conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM version_links WHERE older=?1 AND newer=?2)")?
+        .query_row([older, newer], |r| r.get(0))?;
+    if linked {
+        return Ok(Some(Says::Versions));
+    }
+    let earlier: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM gallery_chain WHERE gallery_id=?2 AND first_gid>0 AND first_gid<gid)
+                AND EXISTS(SELECT 1 FROM galleries WHERE id=?1 AND source_url IS NULL)
+                AND NOT EXISTS(SELECT 1 FROM gallery_chain WHERE gallery_id=?1)",
+        )?
+        .query_row([older, newer], |r| r.get(0))?;
+    Ok(earlier.then_some(Says::HasEarlier))
 }
 
 /// Copies here that the site's version history says a newer copy here replaces: (older
@@ -297,6 +394,72 @@ pub fn superseded(conn: &Connection) -> Result<Vec<(i64, i64)>> {
     // A copy the user hid is settled: hidden to be kept, not to be deleted.
     let hidden = crate::internal::hidden(conn)?;
     out.retain(|(older, keep)| !hidden.contains(older) && !hidden.contains(keep));
+    // Nor is one replaced by itself that updates are off for.
+    let off = crate::internal::updates_off(conn)?;
+    out.retain(|(older, _)| !off.contains(older));
+    Ok(out)
+}
+
+/// A gallery here whose newest version on the site isn't here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Waiting {
+    /// The newest copy here that isn't hidden or about to be deleted.
+    pub gallery_id: i64,
+    /// The newest version's number and link.
+    pub newest: i64,
+    pub url: String,
+    /// Size of the copy here, in bytes.
+    pub size: i64,
+}
+
+/// Every gallery with a newer version on the site than any copy here, the newest uploads
+/// first. Not those whose every copy is hidden or in the delete queue: they aren't wanted.
+/// Nor those whose newest copy here has updates turned off.
+pub fn waiting(conn: &Connection) -> Result<Vec<Waiting>> {
+    let hidden = crate::internal::hidden(conn)?;
+    let mut st = conn.prepare(
+        "SELECT c.first_gid, c.gallery_id, c.gid, c.current_gid, c.current_url, g.size_bytes,
+                EXISTS(SELECT 1 FROM delete_queue q WHERE q.gallery_id=c.gallery_id)
+           FROM gallery_chain c JOIN galleries g ON g.id=c.gallery_id
+          WHERE g.missing=0 ORDER BY c.first_gid, c.gid DESC, c.gallery_id",
+    )?;
+    let mut rows = st.query([])?;
+    let mut out: Vec<Waiting> = Vec::new();
+    // The family being read: its first version, the newest copy here, what it comes to.
+    let mut family: Option<(i64, i64, Waiting)> = None;
+    let mut done = |f: Option<(i64, i64, Waiting)>| {
+        if let Some((_, newest_here, w)) = f {
+            if w.gallery_id != 0 && w.newest > newest_here && !w.url.is_empty() {
+                out.push(w);
+            }
+        }
+    };
+    while let Some(r) = rows.next()? {
+        let (first, id, gid): (i64, i64, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        let (current, url, size): (i64, String, i64) = (r.get(3)?, r.get(4)?, r.get(5)?);
+        let unwanted = r.get::<_, bool>(6)? || hidden.contains(&id);
+        if family.as_ref().is_none_or(|f| f.0 != first) {
+            let none = Waiting {
+                gallery_id: 0,
+                newest: 0,
+                url: String::new(),
+                size: 0,
+            };
+            done(family.replace((first, gid, none)));
+        }
+        if let Some((_, _, w)) = &mut family {
+            if current > w.newest && !url.is_empty() {
+                (w.newest, w.url) = (current, url);
+            }
+            if w.gallery_id == 0 && !unwanted {
+                (w.gallery_id, w.size) = (id, size);
+            }
+        }
+    }
+    done(family);
+    let off = crate::internal::updates_off(conn)?;
+    out.retain(|w| !off.contains(&w.gallery_id));
+    out.sort_by_key(|w| std::cmp::Reverse(w.newest));
     Ok(out)
 }
 

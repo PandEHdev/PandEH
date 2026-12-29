@@ -19,8 +19,8 @@ pub struct DownloadsUi {
     pub open: bool,
     manager: Option<Manager>,
     pub dir: String,
-    /// Downloads go to the library's folder (the first inbox, else the first library folder),
-    /// following it when folders are added: no folder of their own chosen (`download_dir` empty).
+    /// Automatic: downloads go to the library's folder (the first inbox, else the first library
+    /// folder), following it when folders are added: no other folder set (`download_dir` empty).
     pub follow: bool,
     pub at_once: usize,
     pub cbz: bool,
@@ -235,7 +235,20 @@ impl App {
         }
     }
 
-    /// Where downloads can go: a folder of their own, or the library's. None: neither yet.
+    /// Downloads are run here (never in screenshots' demos).
+    pub(crate) fn downloads_running(&self) -> bool {
+        self.downloads.manager.is_some() && self.args.screenshot.is_none()
+    }
+
+    /// One was added to the list: shown and started now.
+    pub(crate) fn downloads_added(&mut self) {
+        self.downloads.rows = None;
+        if let Some(m) = &self.downloads.manager {
+            m.wake();
+        }
+    }
+
+    /// Where downloads can go: the alternate folder set, or the library's. None: neither yet.
     pub fn download_target(&self) -> Option<&str> {
         Some(self.downloads.dir.as_str()).filter(|d| !d.trim().is_empty())
     }
@@ -340,6 +353,13 @@ impl App {
     /// After a scan: finished downloads become linked to their gallery page, from
     /// what the browser sent (else with one metadata request, if the lookup is on).
     pub fn link_finished_downloads(&mut self) {
+        self.link_downloads();
+        if download::settle_notes(&self.conn).is_ok_and(|n| n > 0) {
+            self.downloads.rows = None;
+        }
+    }
+
+    fn link_downloads(&mut self) {
         self.mark_image_downloads();
         let Ok(list) = download::unlinked(&self.conn) else {
             return;
@@ -627,12 +647,16 @@ fn act_buttons(ui: &mut egui::Ui, r: &Row, act: &mut Option<(i64, Act)>) {
     }
     let done = r.state == "done";
     let hint = if done {
-        "Removes it from this list; the file stays"
+        "Off the Downloads list only: the file and the gallery in your library stay"
     } else {
-        "Stops it and deletes what was downloaded"
+        "Stops it, deletes what was downloaded so far and takes it off the Downloads list"
     };
     if ui
-        .button(if done { "Forget" } else { "Cancel" })
+        .button(if done {
+            "Remove from Downloads"
+        } else {
+            "Stop and delete"
+        })
         .on_hover_text(hint)
         .clicked()
     {
@@ -820,8 +844,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
             }
             crate::help::link(app, ui, "downloads");
         });
-        let inside = app.roots.values().any(|r| Path::new(&app.downloads.dir).starts_with(&r.path));
-        if !inside {
+        if app.downloads.dir.trim().is_empty() || outside_library(&app.roots, &app.downloads.dir) {
             ui.colored_label(WARN, "The download folder is not inside a library folder: downloads will not show up in the library or link to their gallery.");
         }
         if !app.companion.enabled {
@@ -968,13 +991,13 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                 }
                 let resp = match r.state.as_str() {
                     "failed" => resp.on_hover_text(&r.error),
-                    "done" => resp.on_hover_text("Double-click to open it in the library"),
+                    "done" => resp.on_hover_text("Double-click to read it"),
                     _ => resp,
                 };
                 resp.context_menu(|ui| {
                     act_buttons(ui, r, &mut act);
                     ui.separator();
-                    if r.state == "done" && ui.button("Open in the library").clicked() {
+                    if r.state == "done" && ui.button("Read").clicked() {
                         open = Some(r.dest.clone());
                         ui.close();
                     }
@@ -1072,9 +1095,6 @@ fn details(
     if r.state != "done" && total > 0 {
         ui.add(egui::ProgressBar::new((done as f32 / total as f32).min(1.0)).desired_height(8.0));
     }
-    if !r.note.is_empty() {
-        ui.add(egui::Label::new(egui::RichText::new(&r.note).color(NOTE)).wrap());
-    }
     if r.state == "failed" {
         ui.add(egui::Label::new(egui::RichText::new(&r.error).color(WARN)).wrap());
         if !r.gallery_url.is_empty()
@@ -1086,7 +1106,10 @@ fn details(
             ctx.open_url(egui::OpenUrl::new_tab(&r.gallery_url));
         }
     }
-    ui.horizontal(|ui| act_buttons(ui, r, act));
+    // A finished one's only button is with those for its file, below.
+    if r.state != "done" {
+        ui.horizontal(|ui| act_buttons(ui, r, act));
+    }
     ui.add_space(6.0);
 
     // Where it came from and where it goes.
@@ -1123,7 +1146,7 @@ fn details(
         } else if r.by_images {
             ui.weak("How");
             ui.label("Image by image, from the gallery page")
-                .on_hover_text("One picture at a time (the resized ones the viewer shows), about every three seconds. It stops at 70% of your image limit, as PandEH counts it, or at the site's limit picture; Retry carries on where it stopped.");
+                .on_hover_text("One picture at a time (as the site shows them to your account), about every three seconds. It stops at 70% of your image limit, as PandEH counts it, or at the site's limit picture; Retry carries on where it stopped.");
             ui.end_row();
             ui.weak("Image limit");
             let pct = app.downloads.image_ceiling_pct;
@@ -1139,6 +1162,12 @@ fn details(
             ui.label(pandeh_core::log::stamp(f));
             ui.end_row();
         }
+        // A newer version of one here, what it replaced, why it is held.
+        if !r.note.is_empty() {
+            ui.weak("Status");
+            ui.add(egui::Label::new(&r.note).wrap());
+            ui.end_row();
+        }
         ui.weak("Saved as");
         let to = if !r.dest.is_empty() {
             r.dest.clone()
@@ -1152,6 +1181,10 @@ fn details(
         ui.add(egui::Label::new(egui::RichText::new(to).small()).wrap().selectable(true));
         ui.end_row();
     });
+    if r.state == "done" {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| act_buttons(ui, r, act));
+    }
     ui.horizontal(|ui| {
         if ui
             .small_button("Copy download link")
@@ -1380,20 +1413,44 @@ fn settings(app: &mut App, ui: &mut egui::Ui) {
     egui::CollapsingHeader::new("Download settings")
         .id_salt("download_settings")
         .default_open(true)
-        .show(ui, |ui| settings_body(app, ui));
+        .show(ui, |ui| settings_body(app, ui, false));
     ui.add_space(2.0);
 }
 
-/// The download settings themselves: here and on Settings → Downloads.
-pub(crate) fn settings_body(app: &mut App, ui: &mut egui::Ui) {
+/// Where downloads go, here and in the setup wizard: the choices, each with its hover text.
+pub(crate) const AUTOMATIC: (&str, &str) = (
+    "Automatic",
+    "Inbox folder, if not applicable, library folder.",
+);
+pub(crate) const ALTERNATE: (&str, &str) = ("Set Alternate Folder", "A folder you choose yourself");
+pub(crate) const OUTSIDE: &str =
+    "Outside your library folders: files saved there won't be scanned into the library.";
+
+/// Whether a download folder is set that no library folder holds, so scans don't find what
+/// is saved there.
+pub(crate) fn outside_library(
+    roots: &std::collections::HashMap<i64, pandeh_core::db::Root>,
+    dir: &str,
+) -> bool {
+    !dir.trim().is_empty()
+        && !roots
+            .values()
+            .any(|r| pandeh_core::scan::is_inside(&r.path, dir))
+}
+
+/// The download settings themselves: here and on Settings → Downloads. `warn_outside`: say
+/// when the folder is outside the library (the Downloads page says so itself).
+pub(crate) fn settings_body(app: &mut App, ui: &mut egui::Ui, warn_outside: bool) {
     let mut changed = false;
     let library = app.library_download_dir();
     let d = &mut app.downloads;
     let mut follow = d.follow;
     ui.horizontal(|ui| {
         ui.label("Save to");
-        ui.radio_value(&mut follow, true, "The library's folder").on_hover_text("The first inbox folder, else the first library folder, so a scan finds them; it follows the library folders as they change");
-        ui.radio_value(&mut follow, false, "A folder of their own");
+        ui.radio_value(&mut follow, true, AUTOMATIC.0)
+            .on_hover_text(AUTOMATIC.1);
+        ui.radio_value(&mut follow, false, ALTERNATE.0)
+            .on_hover_text(ALTERNATE.1);
     });
     if follow != d.follow {
         d.follow = follow;
@@ -1405,7 +1462,10 @@ pub(crate) fn settings_body(app: &mut App, ui: &mut egui::Ui) {
     if d.follow {
         match &library {
             Some(dir) => ui.weak(dir.as_str()),
-            None => ui.colored_label(WARN, "No library folder yet: downloads are refused until there is one (or a folder of their own is chosen)."),
+            None => ui.colored_label(
+                WARN,
+                "No library folder yet: downloads refused until one is selected.",
+            ),
         };
     } else {
         ui.horizontal(|ui| {
@@ -1423,6 +1483,9 @@ pub(crate) fn settings_body(app: &mut App, ui: &mut egui::Ui) {
                 )
                 .changed();
         });
+        if warn_outside && outside_library(&app.roots, &d.dir) {
+            ui.colored_label(WARN, OUTSIDE);
+        }
     }
     ui.horizontal(|ui| {
         ui.label("At most");
@@ -1514,6 +1577,12 @@ pub(crate) fn settings_body(app: &mut App, ui: &mut egui::Ui) {
         )
         .wrap(),
     );
+    // Newer versions, by themselves.
+    ui.add_space(4.0);
+    ui.separator();
+    ui.strong("Newer versions");
+    crate::newer_ui::settings(app, ui);
+    let d = &mut app.downloads;
     // Image by image (Download images with PandEH): one at a time, paced, capped.
     ui.add_space(4.0);
     ui.separator();
@@ -1537,8 +1606,9 @@ pub(crate) fn settings_body(app: &mut App, ui: &mut egui::Ui) {
     changed |= ui
         .checkbox(&mut d.image_originals, "Original files")
         .on_hover_text(
-            "Each page's original file (Download original), as the uploader made it, instead of the resized picture the viewer shows.\n\
-             Warning: an original costs about 10 hits of your image limit per MB (EHWiki), against about 1 for a resized picture, so the limit \
+            "Where the site shows a resized picture, get the page's original file (Download original) instead, as the uploader made it.\n\
+             With Original Images turned on in your settings on the site, most pages come as originals without this; it is then for the ones the site still resizes (very big files).\n\
+             Warning: an original got this way costs about 10 hits of your image limit per MB (EHWiki), against about 1 for a resized picture, so the limit \
              is reached far sooner (a 3 MB page is about 30 hits); and the site may ask for GP for originals instead, in which case the \
              download stops and says so rather than spending any. Archive Download is the cheaper way to get originals.",
         )
@@ -1575,4 +1645,4 @@ fn already_linked(conn: &pandeh_core::rusqlite::Connection, gid: i64, gallery_ur
 }
 
 /// Said when a download is asked for with nowhere to put it.
-const NO_FOLDER: &str = "No download folder yet: add a library folder (downloads go to it) or choose a folder of their own in Settings → Downloads.";
+const NO_FOLDER: &str = "No download folder yet: add a library folder or set an alternate folder in Settings → Downloads.";

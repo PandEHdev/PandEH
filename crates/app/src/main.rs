@@ -21,6 +21,7 @@ mod library;
 mod listview;
 mod lookup_stats_ui;
 mod lookup_ui;
+mod newer_ui;
 mod notify;
 mod organize;
 mod playlist;
@@ -33,6 +34,7 @@ mod stats_ui;
 mod store;
 mod textures;
 mod tools;
+mod updates;
 mod whatsnew;
 mod widgets;
 mod winplace;
@@ -132,6 +134,8 @@ pub struct Args {
     pub doubles_check: Option<usize>,
     /// With `screenshot`: ask to delete the first this many galleries listed (the confirmation).
     pub delete_ask: Option<usize>,
+    /// Pack every folder, or with "unpack" unpack every archive, right away.
+    pub pack_all: Option<String>,
     /// The window's size, "800x1300" (to check layouts: a portrait monitor, a small screen).
     pub window: Option<(f32, f32)>,
     /// With `screenshot`: the reader in its own window (not saved).
@@ -188,6 +192,7 @@ fn parse_args() -> Args {
             "--demo-downloads" => args.demo_downloads = true,
             "--doubles" => args.doubles = true,
             "--doubles-check" => args.doubles_check = it.next().and_then(|s| s.parse().ok()),
+            "--pack-all" => args.pack_all = it.next(),
             "--delete-ask" => args.delete_ask = it.next().and_then(|s| s.parse().ok()),
             "--reader-window" => args.reader_window = true,
             "--remove-data" => args.remove_data = it.next().map(PathBuf::from),
@@ -717,6 +722,8 @@ pub struct App {
     pub doubles: doubles_ui::DoublesUi,
     pub wizard: wizard::Wizard,
     pub whats_new: whatsnew::WhatsNew,
+    pub updates: updates::Updates,
+    pub newer: newer_ui::Newer,
     /// For threads that need to wake the UI.
     pub egui_ctx: Option<egui::Context>,
 }
@@ -890,6 +897,8 @@ impl App {
             doubles: Default::default(),
             wizard: Default::default(),
             whats_new: Default::default(),
+            updates: Default::default(),
+            newer: Default::default(),
             egui_ctx: Some(ctx.clone()),
         };
         if app.bench.is_some() {
@@ -921,6 +930,7 @@ impl App {
         app.load_lookup();
         app.load_companion();
         app.load_downloads();
+        app.load_newer();
         if app.bench.is_some() || app.rbench.is_some() || app.args.screenshot.is_some() {
             app.privacy.locked = false;
         }
@@ -982,6 +992,7 @@ impl App {
             app.maybe_open_wizard();
             let first_start = app.wizard.open;
             app.maybe_open_whats_new(first_start);
+            app.start_updates();
             app.update_old_koakuma_links();
         }
         if let (Some(step), true) = (app.args.wizard, app.args.screenshot.is_some()) {
@@ -1020,6 +1031,10 @@ impl App {
                     app.tools.bench_queue = vec![tools::BenchKind::Reader];
                 }
                 _ => {}
+            }
+            if let Some(what) = app.args.pack_all.clone() {
+                let ids = tools::packable(&app.conn, what != "unpack");
+                app.pack_ids(&cc.egui_ctx, ids, what != "unpack");
             }
             if let Some(n) = app.args.delete_ask {
                 let ids: Vec<i64> = app.ids.iter().take(n).copied().collect();
@@ -1402,7 +1417,16 @@ impl App {
                     if std::mem::take(&mut self.args.dupes_compare) {
                         self.open_compare(ctx, 0);
                     }
+                    // The pair picked before, where it is now; else the list starts at its top.
+                    let at = self.tools.versions.get(self.doubles.versions_at);
+                    let picked = at.map(|v| (v.older, v.newer));
                     self.tools.versions = versions;
+                    self.doubles.versions_at = self
+                        .tools
+                        .versions
+                        .iter()
+                        .position(|v| Some((v.older, v.newer)) == picked)
+                        .unwrap_or(usize::MAX);
                     self.sort_dupe_lists();
                     // Looked at again now, with what the search found.
                     self.doubles.auto_versions_at = None;
@@ -1657,6 +1681,8 @@ impl eframe::App for App {
         self.maybe_end_bans(ctx);
         self.maybe_auto_delete(ctx);
         self.maybe_auto_versions(ctx);
+        self.maybe_look_for_update(ctx);
+        self.maybe_get_newer(ctx);
         self.tray_logic(ctx);
         stalled("Taking in finished work", start.elapsed());
     }
@@ -1694,6 +1720,7 @@ impl eframe::App for App {
             report::crash_window(self, &ctx);
             keys::shortcuts_window(self, &ctx);
             help::window(self, &ctx);
+            updates::window(self, &ctx);
             tools::window(self, &ctx);
             tools::delete_window(self, &ctx);
             tools::pack_choice_window(self, &ctx);
@@ -1725,6 +1752,7 @@ impl eframe::App for App {
             tools::remove_data_window(self, &ctx);
             keys::shortcuts_window(self, &ctx);
             help::window(self, &ctx);
+            updates::window(self, &ctx);
             self.poll_watcher(&ctx);
             library::roots_dialog(self, &ctx);
             wizard::window(self, &ctx);

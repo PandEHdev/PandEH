@@ -4,7 +4,10 @@
 //! Safety: the new copy is written under a temporary name and every entry is
 //! verified against its source by checksum before anything is renamed. The
 //! original is then moved to a holding area, with a note of where its new copy
-//! went. Emptying the holding area checks every original against its copy again
+//! went. A folder and the archive made of it have the same date, either way round. A drive
+//! that goes away midway (a network share, after hibernation) is waited for when a
+//! [`Control`] is given, and nothing is deleted while it can't be seen what became of a
+//! move. Emptying the holding area checks every original against its copy again
 //! and deletes only those whose copy is still there and still matches. The
 //! fingerprint covers the contained files, so a repacked gallery keeps its
 //! identity, tags and progress.
@@ -14,7 +17,8 @@ use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
 /// A time for an archive entry, in local time as zip keeps it: a file's own modified time,
 /// or now. Without one, entries show the format's earliest date, 1 January 1980.
@@ -43,6 +47,162 @@ pub fn file_time(path: &Path) -> zip::DateTime {
     entry_time(std::fs::metadata(path).and_then(|m| m.modified()).ok())
 }
 
+/// The other way round: when an archive says a file was last changed, if it does.
+fn entry_modified(at: Option<zip::DateTime>) -> Option<SystemTime> {
+    // The format's earliest date stands for none.
+    let at = at.filter(|t| t.year() > 1980)?;
+    let days = crate::log::days(at.year() as i64, at.month() as i64, at.day() as i64);
+    let local =
+        days * 86_400 + at.hour() as i64 * 3600 + at.minute() as i64 * 60 + at.second() as i64;
+    let unix = u64::try_from(local - crate::platform::utc_offset_secs()).ok()?;
+    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(unix))
+}
+
+/// For a long run of packing: how it is stopped, and what it says while it waits.
+pub struct Control<'a> {
+    pub stop: &'a AtomicBool,
+    pub say: &'a dyn Fn(&str),
+}
+
+/// Stopped by the user: not a failure.
+#[derive(Debug)]
+pub struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stopped")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+/// Whether this error is a full disk: the next gallery would only meet the same.
+pub fn is_full(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<std::io::Error>())
+        .any(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+            )
+        })
+}
+
+/// Whether this error is a stop asked for.
+pub fn is_stop(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Stopped>().is_some()
+}
+
+impl Control<'_> {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// A pause that a stop ends at once.
+    fn pause(&self, ms: u64) {
+        let end = std::time::Instant::now() + Duration::from_millis(ms);
+        while !self.stopped() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Until the library folder can be reached, however long that takes. False: stopped.
+    fn wait_for(&self, root: &Path) -> bool {
+        let mut said = false;
+        loop {
+            if self.stopped() {
+                return false;
+            }
+            if std::fs::metadata(root).is_ok_and(|m| m.is_dir()) {
+                return true;
+            }
+            if !said {
+                said = true;
+                (self.say)(&format!("Waiting for {} to be back", root.display()));
+            }
+            self.pause(2000);
+        }
+    }
+}
+
+fn check_stop(control: Option<&Control>) -> Result<()> {
+    match control {
+        Some(c) if c.stopped() => Err(Stopped.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Pack or unpack (`work`), again when the drive went away under it.
+fn steadily(
+    root: &Path,
+    control: &Control,
+    mut work: impl FnMut() -> Result<String>,
+) -> Result<String> {
+    let mut tries = 0;
+    loop {
+        if !control.wait_for(root) {
+            return Err(Stopped.into());
+        }
+        let e = match work() {
+            Ok(rel) => return Ok(rel),
+            // Trying again would meet the copy already made.
+            Err(e) if is_stop(&e) || e.to_string() == LOST_SIGHT => return Err(e),
+            Err(e) => e,
+        };
+        tries += 1;
+        let away = e
+            .chain()
+            .filter_map(|c| c.downcast_ref::<std::io::Error>())
+            .any(crate::platform::went_away)
+            || std::fs::metadata(root).is_err();
+        // Once it went away, what is wrong just after it is back is most likely the same.
+        if tries > 5 || !(away || tries > 1) {
+            return Err(e);
+        }
+        control.pause(3000);
+    }
+}
+
+/// `pack_as`, for a long run: see [`Control`].
+pub fn pack_steadily(root: &Path, rel: &str, ext: &str, control: &Control) -> Result<String> {
+    steadily(root, control, || pack_with(root, rel, ext, Some(control)))
+}
+
+/// `unpack`, for a long run: see [`Control`].
+pub fn unpack_steadily(root: &Path, rel: &str, control: &Control) -> Result<String> {
+    steadily(root, control, || unpack_with(root, rel, Some(control)))
+}
+
+/// How a rename ended. A share can carry one out and lose the connection before saying so.
+#[derive(Debug)]
+enum Move {
+    Done,
+    /// It is still where it was.
+    Stayed(std::io::Error),
+    /// Neither can be seen.
+    Unknown(std::io::Error),
+}
+
+/// Rename, and on an error look at what became of it.
+fn move_to(root: &Path, from: &Path, to: &Path, control: Option<&Control>) -> Move {
+    let Err(e) = crate::platform::rename_with_retry(from, to) else {
+        return Move::Done;
+    };
+    for _ in 0..5 {
+        if std::fs::metadata(from).is_ok() {
+            return Move::Stayed(e);
+        }
+        if std::fs::metadata(to).is_ok() {
+            return Move::Done;
+        }
+        match control {
+            Some(c) if c.wait_for(root) => c.pause(500),
+            _ => break,
+        }
+    }
+    Move::Unknown(e)
+}
+
 pub const HOLDING_DIR: &str = ".pandeh-holding";
 /// Beside each held original: the root-relative path of the copy that replaced it.
 const NOTE_EXT: &str = ".copied-to";
@@ -51,9 +211,15 @@ fn checksum(bytes: &[u8]) -> blake3::Hash {
     blake3::hash(bytes)
 }
 
-fn into_holding(root: &Path, original: &Path, copy_rel: &str) -> Result<()> {
+fn into_holding(root: &Path, original: &Path, copy_rel: &str, control: Option<&Control>) -> Move {
     let dir = root.join(HOLDING_DIR);
-    std::fs::create_dir_all(&dir)?;
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        // Not tried: but gone for certain only if it can be seen where it was.
+        return match std::fs::metadata(original) {
+            Ok(_) => Move::Stayed(e),
+            Err(_) => Move::Unknown(e),
+        };
+    }
     let name = original
         .file_name()
         .unwrap_or_default()
@@ -65,11 +231,20 @@ fn into_holding(root: &Path, original: &Path, copy_rel: &str) -> Result<()> {
         n += 1;
         dest = dir.join(format!("{name} ({n})"));
     }
-    crate::platform::rename_with_retry(original, &dest)
-        .with_context(|| format!("moving {} to the holding area", original.display()))?;
-    // Without the note the original is simply never deleted automatically.
-    let _ = std::fs::write(note_for(&dest), copy_rel);
-    Ok(())
+    let moved = move_to(root, original, &dest, control);
+    if matches!(moved, Move::Done) {
+        // Without the note the original is simply never deleted automatically.
+        for _ in 0..3 {
+            if std::fs::write(note_for(&dest), copy_rel).is_ok() {
+                break;
+            }
+            match control {
+                Some(c) if c.wait_for(root) => c.pause(500),
+                _ => break,
+            }
+        }
+    }
+    moved
 }
 
 fn note_for(held: &Path) -> PathBuf {
@@ -86,7 +261,12 @@ pub fn pack(root: &Path, rel: &str) -> Result<String> {
 /// Pack the folder gallery at `rel` into `<folder>.<ext>` (`cbz` or `zip`: the same stored
 /// archive either way, only the name differs). Returns the archive's root-relative path.
 pub fn pack_as(root: &Path, rel: &str, ext: &str) -> Result<String> {
+    pack_with(root, rel, ext, None)
+}
+
+fn pack_with(root: &Path, rel: &str, ext: &str, control: Option<&Control>) -> Result<String> {
     let folder = abs_path(root, rel);
+    let date = std::fs::metadata(&folder).and_then(|m| m.modified()).ok();
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     for e in std::fs::read_dir(&folder)? {
         let e = e?;
@@ -114,6 +294,7 @@ pub fn pack_as(root: &Path, rel: &str, ext: &str) -> Result<String> {
             .compression_method(zip::CompressionMethod::Stored)
             .large_file(true);
         for (name, path) in &files {
+            check_stop(control)?;
             let bytes = std::fs::read(path)?;
             sums.push(checksum(&bytes));
             zip.start_file(name.as_str(), opts.last_modified_time(file_time(path)))?;
@@ -137,6 +318,7 @@ pub fn pack_as(root: &Path, rel: &str, ext: &str) -> Result<String> {
             );
         }
         for (i, (name, _)) in files.iter().enumerate() {
+            check_stop(control)?;
             let mut entry = zip.by_index(i)?;
             let mut bytes = Vec::with_capacity(entry.size() as usize);
             entry.read_to_end(&mut bytes)?;
@@ -145,28 +327,49 @@ pub fn pack_as(root: &Path, rel: &str, ext: &str) -> Result<String> {
             }
         }
         drop(zip);
-        Ok(crate::platform::sync_file(&tmp)?)
+        crate::platform::sync_file(&tmp)?;
+        // Its folder's date, or the archive would look as if it were from today.
+        if let Some(date) = date {
+            let _ = crate::platform::set_modified(&tmp, date);
+        }
+        Ok(())
     };
     if let Err(e) = verify() {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.context("verification failed; the original folder was not touched"));
     }
-    if let Err(e) = std::fs::rename(&tmp, &archive) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(anyhow::Error::from(e).context("the original folder was not touched"));
+    match move_to(root, &tmp, &archive, control) {
+        Move::Done => {}
+        Move::Stayed(e) | Move::Unknown(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(anyhow::Error::from(e).context("the original folder was not touched"));
+        }
     }
     // Both copies left in place would show up as two galleries: if the original
-    // cannot be moved aside, the new archive goes instead.
-    if let Err(e) = into_holding(root, &folder, &format!("{rel}.{ext}")) {
-        let _ = std::fs::remove_file(&archive);
-        return Err(e.context("the folder is still in use, so it was left as it was"));
+    // cannot be moved aside, the new archive goes instead. Only if it is still there, though:
+    // otherwise the new archive may be all the library has.
+    match into_holding(root, &folder, &format!("{rel}.{ext}"), control) {
+        Move::Done => {}
+        Move::Stayed(e) => {
+            let _ = std::fs::remove_file(&archive);
+            return Err(anyhow::Error::from(e)
+                .context("the folder is still in use, so it was left as it was"));
+        }
+        Move::Unknown(e) => return Err(anyhow::Error::from(e).context(LOST_SIGHT)),
     }
     Ok(format!("{rel}.{ext}"))
 }
 
+const LOST_SIGHT: &str = "the drive went away while the original was being moved to the holding area, so both copies were kept";
+
 /// Unpack the archive gallery at `rel` into a folder beside it. Returns the folder's root-relative path.
 pub fn unpack(root: &Path, rel: &str) -> Result<String> {
+    unpack_with(root, rel, None)
+}
+
+fn unpack_with(root: &Path, rel: &str, control: Option<&Control>) -> Result<String> {
     let archive = abs_path(root, rel);
+    let date = std::fs::metadata(&archive).and_then(|m| m.modified()).ok();
     let stem = rel.rsplit_once('.').map_or(rel, |(s, _)| s);
     let folder = abs_path(root, stem);
     let tmp = crate::platform::temp_beside(&folder);
@@ -179,6 +382,7 @@ pub fn unpack(root: &Path, rel: &str) -> Result<String> {
         let mut zip =
             zip::ZipArchive::new(std::io::BufReader::new(std::fs::File::open(&archive)?))?;
         for i in 0..zip.len() {
+            check_stop(control)?;
             let mut entry = zip.by_index(i)?;
             if entry.is_dir() {
                 continue;
@@ -201,10 +405,17 @@ pub fn unpack(root: &Path, rel: &str) -> Result<String> {
             let bytes = crate::io::read_at_most(&mut entry, size, 4 << 30)
                 .with_context(|| format!("reading {base}"))?;
             std::fs::write(&out, &bytes)?;
+            if let Some(at) = entry_modified(entry.last_modified()).or(date) {
+                let _ = crate::platform::set_modified(&out, at);
+            }
             // Verify what landed on disk.
             if checksum(&std::fs::read(&out)?) != checksum(&bytes) {
                 bail!("{base} does not match the archive after unpacking");
             }
+        }
+        // Last: every file written into it gives a folder today's date.
+        if let Some(date) = date {
+            let _ = crate::platform::set_modified(&tmp, date);
         }
         Ok(())
     };
@@ -212,13 +423,21 @@ pub fn unpack(root: &Path, rel: &str) -> Result<String> {
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(e.context("unpacking failed; the archive was not touched"));
     }
-    if let Err(e) = std::fs::rename(&tmp, &folder) {
-        let _ = std::fs::remove_dir_all(&tmp);
-        return Err(anyhow::Error::from(e).context("the archive was not touched"));
+    match move_to(root, &tmp, &folder, control) {
+        Move::Done => {}
+        Move::Stayed(e) | Move::Unknown(e) => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(anyhow::Error::from(e).context("the archive was not touched"));
+        }
     }
-    if let Err(e) = into_holding(root, &archive, stem) {
-        let _ = std::fs::remove_dir_all(&folder);
-        return Err(e.context("the archive is still in use, so it was left as it was"));
+    match into_holding(root, &archive, stem, control) {
+        Move::Done => {}
+        Move::Stayed(e) => {
+            let _ = std::fs::remove_dir_all(&folder);
+            return Err(anyhow::Error::from(e)
+                .context("the archive is still in use, so it was left as it was"));
+        }
+        Move::Unknown(e) => return Err(anyhow::Error::from(e).context(LOST_SIGHT)),
     }
     Ok(stem.to_string())
 }
@@ -390,19 +609,33 @@ fn check_one(root: &Path, held: &Path) -> (Option<String>, Verdict) {
 
 /// Check every held original under `root` against its copy. Reads both in full.
 pub fn check_holding(root: &Path) -> Vec<HeldCheck> {
-    holding(root)
-        .into_iter()
-        .map(|(held, size)| {
-            let (copy, verdict) = check_one(root, &held);
-            HeldCheck {
-                root: root.to_path_buf(),
-                held,
-                size,
-                copy,
-                verdict,
-            }
-        })
-        .collect()
+    check_held(root, holding(root), &AtomicBool::new(false), &|_| {})
+}
+
+/// The same for these of its originals ([`holding`]), saying which is next; stopped, those
+/// checked so far.
+pub fn check_held(
+    root: &Path,
+    held: Vec<(PathBuf, u64)>,
+    stop: &AtomicBool,
+    say: &dyn Fn(usize),
+) -> Vec<HeldCheck> {
+    let mut out = Vec::with_capacity(held.len());
+    for (i, (held, size)) in held.into_iter().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        say(i);
+        let (copy, verdict) = check_one(root, &held);
+        out.push(HeldCheck {
+            root: root.to_path_buf(),
+            held,
+            size,
+            copy,
+            verdict,
+        });
+    }
+    out
 }
 
 #[derive(Clone, Debug, Default)]
@@ -464,4 +697,30 @@ pub fn empty_checked(checks: &[HeldCheck]) -> EmptyReport {
         }
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A share that did the rename but lost the connection before answering: seen as done.
+    #[test]
+    fn a_move_that_failed_is_looked_into() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        std::fs::write(&b, "moved already").unwrap();
+        assert!(matches!(move_to(tmp.path(), &a, &b, None), Move::Done));
+        std::fs::remove_file(&b).unwrap();
+        assert!(matches!(
+            move_to(tmp.path(), &a, &b, None),
+            Move::Unknown(_)
+        ));
+        // Still there, and the place it should go to is not.
+        std::fs::write(&a, "here").unwrap();
+        let nowhere = tmp.path().join("none").join("b");
+        assert!(matches!(
+            move_to(tmp.path(), &a, &nowhere, None),
+            Move::Stayed(_)
+        ));
+    }
 }

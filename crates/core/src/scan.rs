@@ -238,6 +238,13 @@ fn nested_rel(outer: &str, inner: &str) -> Option<String> {
     (!rest.is_empty()).then(|| rest.to_string())
 }
 
+/// Whether `inner` is the folder `outer` or somewhere in it, going by the paths alone (nothing
+/// is read from the disk).
+pub fn is_inside(outer: &str, inner: &str) -> bool {
+    let norm = |p: &str| fold(p.trim().replace('\\', "/").trim_end_matches('/'));
+    norm(outer) == norm(inner) || nested_rel(outer.trim(), inner.trim()).is_some()
+}
+
 /// Absolute path of a root-relative, '/'-separated path.
 pub fn abs_path(root: &Path, rel: &str) -> PathBuf {
     let mut p = root.to_path_buf();
@@ -646,6 +653,14 @@ impl Writer<'_> {
         Ok(())
     }
 
+    fn row_at(&self, root_id: i64, rel: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT id FROM galleries WHERE root_id=?1 AND path=?2")?
+            .query_row(params![root_id, rel], |r| r.get(0))
+            .optional()?)
+    }
+
     fn found(&mut self, known: &Known, f: Found) -> Result<()> {
         self.report.galleries_seen += 1;
         self.progress.galleries_seen.fetch_add(1, Ordering::Relaxed);
@@ -692,6 +707,87 @@ pub fn look_again(conn: &Connection, gallery_id: i64) -> Result<()> {
         [gallery_id],
     )?;
     conn.execute("UPDATE galleries SET mtime=0 WHERE id=?1", [gallery_id])?;
+    Ok(())
+}
+
+/// The gallery `id` was packed or unpacked and lives at `rel` now, in the same root: its row
+/// is brought up to date from the files there, as a scan would, without looking at anything
+/// else. So a long run of packing leaves every gallery opening as it goes.
+pub fn repacked(conn: &Connection, id: i64, root: &Path, rel: &str) -> Result<()> {
+    let root_id = conn.query_row("SELECT root_id FROM galleries WHERE id=?1", [id], |r| {
+        r.get(0)
+    })?;
+    let abs = abs_path(root, rel);
+    let md = std::fs::metadata(&abs)?;
+    let mtime = mtime_ns(md.modified());
+    let progress = Arc::new(ScanProgress::default());
+    // Read by the scan's own code; whatever it would queue for later goes nowhere.
+    let (jobs_tx, jobs_rx) = chan::unbounded();
+    let (out, _out_rx) = chan::unbounded();
+    let ctx = WorkerCtx {
+        root_id,
+        root_path: root.to_path_buf(),
+        known: Default::default(),
+        force: true,
+        trust_listing: crate::platform::is_network_path(root),
+        nested_roots: Default::default(),
+        jobs_tx,
+        jobs_rx,
+        out,
+        pending: Default::default(),
+        progress: progress.clone(),
+    };
+    let f = if md.is_dir() {
+        let l = list_dir(&ctx, rel, mtime)?;
+        Found {
+            root_id,
+            rel: l.rel,
+            kind: KIND_FOLDER,
+            mtime,
+            size: l.pages.iter().map(|p| p.size).sum(),
+            fp: fingerprint(l.pages.iter().map(|p| (p.name.as_str(), p.size))),
+            pages: l.pages,
+            sidecars: l.sidecars,
+        }
+    } else {
+        read_archive(&ctx, rel, md.len() as i64, mtime)?
+            .ok_or_else(|| anyhow::anyhow!("no pages in {rel}"))?
+    };
+    if f.pages.is_empty() {
+        anyhow::bail!("no pages in {rel}");
+    }
+    let mut report = ScanReport::default();
+    let tx = conn.unchecked_transaction()?;
+    let mut w = Writer {
+        conn: &tx,
+        progress: &progress,
+        report: &mut report,
+        seen: &mut HashSet::new(),
+        deferred: &mut Vec::new(),
+        // The transaction here is the one around it.
+        in_tx: true,
+        tx_ops: 0,
+        tx_started: Instant::now(),
+    };
+    // Another row there is of an archive that once was, or of a scan that came just between.
+    // It takes the place this one leaves, as gone from disk, so nothing noted on it is lost.
+    if let Some(other) = w.row_at(root_id, rel)?.filter(|o| *o != id) {
+        let old: String =
+            tx.query_row("SELECT path FROM galleries WHERE id=?1", [id], |r| r.get(0))?;
+        let between = format!("{rel}/{id}");
+        for (gid, path) in [(id, &between), (other, &old)] {
+            tx.execute(
+                "UPDATE galleries SET path=?2, missing=1 WHERE id=?1",
+                params![gid, path],
+            )?;
+        }
+    }
+    w.relocate(id, &f)?;
+    tx.execute(
+        "UPDATE galleries SET fingerprint=?2 WHERE id=?1",
+        params![id, f.fp],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -975,6 +1071,8 @@ fn scan_inner(
     for f in deferred {
         match by_fp.get_mut(&f.fp).and_then(|ids| ids.pop()) {
             Some(id) => w.relocate(id, &f)?,
+            // Packed or moved here by the app while the scan ran: its row says so already.
+            None if w.row_at(f.root_id, &f.rel)?.is_some() => {}
             None => {
                 w.insert(&f)?;
             }

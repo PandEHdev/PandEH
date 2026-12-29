@@ -14,7 +14,8 @@ Where it keeps its data
   Normally in %LOCALAPPDATA%\PandEH (the index, thumbnails, settings and logs).
   Portable mode: create an empty file named "portable" (no extension) next to
   pandeh.exe, and everything is kept in a "data" folder beside it instead.
-  Sign-ins for the lookup sites are kept in Windows Credential Manager either way.
+  Sign-ins for the lookup sites are kept in Windows Credential Manager either way, and
+  every copy of PandEH on the same Windows account shares them.
 
 AVIF and HEIC images need Microsoft's free "HEIF Image Extensions" plus
 "AV1 Video Extension" (AVIF) or "HEVC Video Extensions" (HEIC) from the Microsoft Store.

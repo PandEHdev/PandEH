@@ -111,11 +111,7 @@ impl Upscaler {
 impl Download {
     /// Whether `bytes` are the file expected.
     pub fn check(&self, bytes: &[u8]) -> Result<()> {
-        use sha2::Digest;
-        let got: String = sha2::Sha256::digest(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let got = crate::filehash::sha256(bytes);
         if got != self.sha256 {
             bail!("the file downloaded is not the one PandEH expects, so nothing was installed (its SHA-256 is {got})");
         }

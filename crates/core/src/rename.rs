@@ -85,7 +85,7 @@ fn rename_keeping(
 ) -> Result<String> {
     let found: Option<(String, String, i64, String)> = conn
         .query_row(
-            "SELECT r.path, g.path, g.kind, g.folder_name FROM galleries g JOIN roots r ON r.id=g.root_id WHERE g.id=?1",
+            &format!("SELECT {}, g.path, g.kind, g.folder_name FROM galleries g JOIN roots r ON r.id=g.root_id WHERE g.id=?1", crate::db::ROOT_PATH),
             [gallery_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
@@ -394,7 +394,7 @@ pub fn propose(conn: &Connection, ids: &[i64], source: &NameSource) -> Result<Ve
     for &id in ids {
         let row: Option<(String, String, i64, String)> = conn
             .query_row(
-                "SELECT r.path, g.path, g.kind, g.folder_name FROM galleries g JOIN roots r ON r.id=g.root_id WHERE g.id=?1",
+                &format!("SELECT {}, g.path, g.kind, g.folder_name FROM galleries g JOIN roots r ON r.id=g.root_id WHERE g.id=?1", crate::db::ROOT_PATH),
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )

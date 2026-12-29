@@ -1,6 +1,7 @@
 //! Online metadata lookup tab. Off until the user enables it; nothing here
 //! runs during a scan or on its own.
 
+use crate::widgets::count;
 use crate::{App, Event};
 use eframe::egui::{self, Color32};
 use pandeh_lookup::{Provider, QueueStatus, Review, Settings};
@@ -10,6 +11,45 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) const WARN: Color32 = Color32::from_rgb(240, 120, 100);
+
+/// Said the same in Tools → Online lookup and in the Lookup view, which share these buttons.
+const SELECTION_TIP: &str = "The galleries selected in the library";
+const LIST_TIP: &str = "Every gallery the library shows now (its current search), after asking. Galleries with a source link are skipped.";
+const CLEAR_TIP: &str =
+    "Takes matched, not-found and failed entries off the lookup's lists; links and tags stay";
+const MISSED_TIP: &str =
+    "Galleries searched before this sign-in, which may be hidden on E-Hentai. They join the queue.";
+
+/// The question before the library's whole list is queued: the list, once it is answered yes.
+fn confirm_queue_list(app: &mut App, ui: &mut egui::Ui) -> Option<Vec<i64>> {
+    if !app.lookup.confirm_all {
+        return None;
+    }
+    let est = QueueStatus {
+        pending: app.ids.len() as i64,
+        ..Default::default()
+    };
+    let pace = app.pace(pandeh_lookup::ehentai::SITE);
+    let mut yes = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(
+            WARN,
+            format!(
+                "Queue {}? That takes {} in the background. Galleries that already have a source link are skipped.",
+                crate::widgets::galleries(app.ids.len()),
+                duration(pandeh_lookup::eta_ms(&est, &pace, 25))
+            ),
+        );
+        if ui.button("Queue them").clicked() {
+            yes = true;
+            app.lookup.confirm_all = false;
+        }
+        if ui.button("Cancel").clicked() {
+            app.lookup.confirm_all = false;
+        }
+    });
+    yes.then(|| app.ids.clone())
+}
 pub(crate) const GOOD: Color32 = Color32::from_rgb(120, 200, 120);
 
 /// One site in the user's list: tried in this order, when enabled.
@@ -1162,8 +1202,11 @@ pub fn tab(app: &mut App, ui: &mut egui::Ui) {
             .unwrap_or(0);
         if missed > 0
             && ui
-                .button(format!("Search {} for the {missed} {covered_name} did not find", by.name()))
-                .on_hover_text("Galleries searched before this sign-in, which may be hidden on E-Hentai. They join the queue.")
+                .button(format!(
+                    "Search {} for the {missed} {covered_name} did not find",
+                    by.name()
+                ))
+                .on_hover_text(MISSED_TIP)
                 .clicked()
         {
             app.search_missed(ui.ctx(), covered, by, missed, true);
@@ -1232,15 +1275,11 @@ pub fn tab(app: &mut App, ui: &mut egui::Ui) {
     let any_halted = statuses.iter().any(|s| s.halted.is_some());
     ui.horizontal(|ui| {
         let can_queue = !chain.is_empty();
-        if ui.add_enabled(can_queue && !targets.is_empty(), egui::Button::new(format!("Queue selection ({})", targets.len()))).clicked() {
+        if ui.add_enabled(can_queue && !targets.is_empty(), egui::Button::new(format!("Queue selection{}", count(targets.len())))).on_hover_text(SELECTION_TIP).clicked() {
             queue = Some(targets.clone());
         }
-        if ui.add_enabled(can_queue, egui::Button::new(format!("Queue the current list ({})", app.ids.len()))).clicked() {
-            if app.ids.len() > 500 {
-                app.lookup.confirm_all = true;
-            } else {
-                queue = Some(app.ids.clone());
-            }
+        if ui.add_enabled(can_queue, egui::Button::new(format!("Queue the library list{}", count(app.ids.len())))).on_hover_text(LIST_TIP).clicked() {
+            app.lookup.confirm_all = true;
         }
         if running {
             if ui.button("Pause").clicked() {
@@ -1249,7 +1288,7 @@ pub fn tab(app: &mut App, ui: &mut egui::Ui) {
         } else if ui.add_enabled(waiting > 0 && !runnable.is_empty() && !any_halted, egui::Button::new("Start")).clicked() {
             app.start_lookup(&ctx);
         }
-        if ui.button("Clear finished").clicked() {
+        if ui.button("Clear finished").on_hover_text(CLEAR_TIP).clicked() {
             let _ = pandeh_lookup::clear_finished(&app.conn);
             app.lookup.status = None;
         }
@@ -1275,23 +1314,7 @@ pub fn tab(app: &mut App, ui: &mut egui::Ui) {
     if chain.is_empty() {
         ui.colored_label(WARN, "Enable at least one site to queue galleries.");
     }
-    if app.lookup.confirm_all {
-        let est = QueueStatus {
-            pending: app.ids.len() as i64,
-            ..Default::default()
-        };
-        let pace = app.pace(pandeh_lookup::ehentai::SITE);
-        ui.colored_label(WARN, format!("{} galleries will take {} in the background. Galleries that already have a source link are skipped.", app.ids.len(), duration(pandeh_lookup::eta_ms(&est, &pace, 25))));
-        ui.horizontal(|ui| {
-            if ui.button("Queue them").clicked() {
-                queue = Some(app.ids.clone());
-                app.lookup.confirm_all = false;
-            }
-            if ui.button("Cancel").clicked() {
-                app.lookup.confirm_all = false;
-            }
-        });
-    }
+    queue = queue.or(confirm_queue_list(app, ui));
     if let Some(ids) = queue {
         app.queue_galleries(&ctx, ids, false, true);
     }
@@ -2326,7 +2349,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                     && ui.button("Search them all again").on_hover_text("Each one goes back in the queue, on the site that found nothing.").clicked()
                 {
                     let n = pandeh_lookup::search_again_not_found(&app.conn, pandeh_core::now_ms()).unwrap_or(0);
-                    app.status = Some(format!("Searching {n} galleries again."));
+                    app.status = Some(format!("Searching {} again.", crate::widgets::galleries(n)));
                     app.lookup_changed();
                     app.lookup.entries = None;
                     app.lookup.older = None;
@@ -2474,7 +2497,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                             ui.close();
                         }
                         if ui
-                            .button(format!("Check Duplicate Images{n}"))
+                            .button(format!("Doubled pages{n}"))
                             .on_hover_text("Pages in a gallery more than once: checks these now and lists them in Dupe Checker → Doubled pages, saying why one is not listed. They stay in To review.")
                             .clicked()
                         {
@@ -2499,17 +2522,17 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                             }
                         };
                         match shelf {
-                            Shelf::Waiting => item(ui, format!("Take off the queue{n}"), "Not searched; they can be queued again later", RowAction::Remove),
+                            Shelf::Waiting => item(ui, format!("Take off the lookup queue{n}"), "Not searched; they can be queued again later", RowAction::Remove),
                             Shelf::NotFound | Shelf::Failed => {
                                 item(ui, format!("Search again{n}"), "Asks the site again with the current matching", RowAction::SearchAgain);
-                                item(ui, format!("Remove from the list{n}"), "Off this list; nothing else changes", RowAction::Remove);
+                                item(ui, format!("Remove from Lookup{n}"), "Off the Lookup view's lists; the gallery and its files stay", RowAction::Remove);
                             }
                             Shelf::Matched => {
                                 item(ui, format!("Read the metadata again{n}"), "Tags and titles from the site again (one request per 25 galleries, no search)", RowAction::Refresh);
                                 if these.len() == 1 {
                                     item(ui, "Open the site's page".to_string(), "In the browser", RowAction::OpenSource);
                                 }
-                                item(ui, format!("Remove from the list{n}"), "Off this list; the link and tags stay", RowAction::Remove);
+                                item(ui, format!("Remove from Lookup{n}"), "Off the Lookup view's lists; the gallery, its link and tags stay", RowAction::Remove);
                             }
                             Shelf::Review => {}
                         }
@@ -2517,7 +2540,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                         if these.len() == 1 {
                             item(ui, "Show in the library".to_string(), "Closes the Lookup view and selects it", RowAction::Show);
                         }
-                        item(ui, format!("Check Duplicate Images{n}"), "Pages in a gallery more than once: checks these now and lists them in Dupe Checker → Doubled pages", RowAction::Doubles);
+                        item(ui, format!("Doubled pages{n}"), "Pages in a gallery more than once: checks these now and lists them in Dupe Checker → Doubled pages", RowAction::Doubles);
                     });
                 }
                 if resp.double_clicked() {
@@ -2774,18 +2797,18 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui, statuses: &[QueueStatus], running: 
             app.lookup.entries = None;
         }
         ui.end_row();
-        if ui.add_enabled(!chain.is_empty() && !targets.is_empty(), egui::Button::new(format!("Queue selection ({})", targets.len()))).on_hover_text("The galleries selected in the library").clicked() {
+        if ui.add_enabled(!chain.is_empty() && !targets.is_empty(), egui::Button::new(format!("Queue selection{}", count(targets.len())))).on_hover_text(SELECTION_TIP).clicked() {
             queue = Some(targets.clone());
         }
         if ui
-            .add_enabled(!chain.is_empty(), egui::Button::new(format!("Queue the library list ({})", app.ids.len())))
-            .on_hover_text("Every gallery the library shows now (its current search). Galleries with a source link are skipped.")
+            .add_enabled(!chain.is_empty(), egui::Button::new(format!("Queue the library list{}", count(app.ids.len()))))
+            .on_hover_text(LIST_TIP)
             .clicked()
         {
             app.lookup.confirm_all = true;
         }
         ui.separator();
-        if ui.button("Clear finished").on_hover_text("Takes matched, not-found and failed entries off these lists; links and tags stay").clicked() {
+        if ui.button("Clear finished").on_hover_text(CLEAR_TIP).clicked() {
             let _ = pandeh_lookup::clear_finished(&app.conn);
             app.lookup_changed();
             app.lookup.entries = None;
@@ -2880,37 +2903,22 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui, statuses: &[QueueStatus], running: 
             .unwrap_or(0);
         if missed > 0 {
             ui.horizontal(|ui| {
-                ui.weak(format!("{missed} galleries {} found nothing for were never searched on {}, which shows hidden galleries too.", site_name(covered), by.name()));
-                if ui.button(format!("Search {}", by.name())).clicked() {
+                ui.weak(format!("{} shows hidden galleries too.", by.name()));
+                if ui
+                    .button(format!(
+                        "Search {} for the {missed} {} did not find",
+                        by.name(),
+                        site_name(covered)
+                    ))
+                    .on_hover_text(MISSED_TIP)
+                    .clicked()
+                {
                     app.search_missed(&ctx, covered, by, missed, false);
                 }
             });
         }
     }
-    if app.lookup.confirm_all {
-        let est = QueueStatus {
-            pending: app.ids.len() as i64,
-            ..Default::default()
-        };
-        let pace = app.pace(pandeh_lookup::ehentai::SITE);
-        ui.horizontal_wrapped(|ui| {
-            ui.colored_label(
-                WARN,
-                format!(
-                    "Queue {} galleries? That takes {} in the background.",
-                    app.ids.len(),
-                    duration(pandeh_lookup::eta_ms(&est, &pace, 25))
-                ),
-            );
-            if ui.button("Queue them").clicked() {
-                queue = Some(app.ids.clone());
-                app.lookup.confirm_all = false;
-            }
-            if ui.button("Cancel").clicked() {
-                app.lookup.confirm_all = false;
-            }
-        });
-    }
+    queue = queue.or(confirm_queue_list(app, ui));
     if let Some(ids) = queue {
         app.queue_galleries(&ctx, ids, !any_halted, false);
     }
@@ -3382,13 +3390,13 @@ fn entry_details(app: &mut App, ui: &mut egui::Ui, e: &pandeh_lookup::Entry) {
         }
         if e.state != "done" {
             let label = if matches!(e.state.as_str(), "pending" | "identified") {
-                "Take off the queue"
+                "Take off the lookup queue"
             } else {
-                "Forget"
+                "Remove from Lookup"
             };
             if ui
                 .button(label)
-                .on_hover_text("Removes it from these lists; links and tags stay")
+                .on_hover_text("Off the Lookup view's lists; the gallery, its links and tags stay")
                 .clicked()
             {
                 let summary = format!(
@@ -3551,12 +3559,12 @@ fn picked_details(app: &mut App, ui: &mut egui::Ui, picked: &[pandeh_lookup::Ent
             .collect()
     };
     ui.horizontal_wrapped(|ui| {
-        if !retry.is_empty() && ui.button(format!("Search again ({})", retry.len())).on_hover_text("Each goes back to Waiting, to be searched again with the current matching on its site").clicked() {
+        if !retry.is_empty() && ui.button(format!("Search again{}", count(retry.len()))).on_hover_text("Each goes back to Waiting, to be searched again with the current matching on its site").clicked() {
             change = Some((true, sites(&retry)));
         }
         if !removable.is_empty() {
-            let label = if waiting { "Take off the queue" } else { "Forget" };
-            if ui.button(format!("{label} ({})", removable.len())).on_hover_text("Removes them from these lists; links and tags stay").clicked() {
+            let label = if waiting { "Take off the lookup queue" } else { "Remove from Lookup" };
+            if ui.button(format!("{label} ({})", removable.len())).on_hover_text("Off the Lookup view's lists; the galleries, their links and tags stay").clicked() {
                 change = Some((false, sites(&removable)));
             }
         }
@@ -3611,8 +3619,11 @@ fn picked_details(app: &mut App, ui: &mut egui::Ui, picked: &[pandeh_lookup::Ent
             },
             move |app, ctx, done| {
                 app.status = Some(match done {
-                    Ok(n) if again => format!("Searching {n} galleries again."),
-                    Ok(n) => format!("Took {n} galleries off the lookup's lists."),
+                    Ok(n) if again => format!("Searching {} again.", crate::widgets::galleries(n)),
+                    Ok(n) => format!(
+                        "Took {} off the lookup's lists.",
+                        crate::widgets::galleries(n)
+                    ),
                     Err(e) => e,
                 });
                 app.lookup.picked.clear();

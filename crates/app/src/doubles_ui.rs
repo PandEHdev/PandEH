@@ -1,6 +1,7 @@
 //! The Doubled pages view: galleries with their pages in them twice (two copies of a
 //! download merged into one folder), and removing the extra copies.
 
+use crate::widgets::{count, galleries};
 use crate::{App, Event};
 use eframe::egui;
 use pandeh_core::doubles::{self, Checked, Copy, Doubled, Keep, Stage};
@@ -31,12 +32,19 @@ pub struct DoublesUi {
     /// move them, Enter compares).
     pub(crate) dupes_at: usize,
     pub(crate) versions_at: usize,
+    /// Newer versions as last drawn: the picked row, `versions_at` and the pair there.
+    pub(crate) versions_shown: (usize, usize, Option<(i64, i64)>),
     /// Rows picked for the right-click menu (Ctrl and Shift add), and where a Shift range
     /// starts: duplicate groups (by their galleries), version pairs, doubled galleries.
     pub(crate) dupes_picked: std::collections::HashSet<Vec<i64>>,
     pub(crate) dupes_anchor: Option<Vec<i64>>,
-    pub(crate) versions_picked: std::collections::HashSet<(i64, i64)>,
-    pub(crate) versions_anchor: Option<(i64, i64)>,
+    /// Rows picked in Newer versions: (the newest copy, whether it holds chapters).
+    pub(crate) versions_picked: std::collections::HashSet<(i64, bool)>,
+    pub(crate) versions_anchor: Option<(i64, bool)>,
+    /// What the site says of each pair (older, newer), read as the list is sorted.
+    pub(crate) versions_site: std::collections::HashMap<(i64, i64), pandeh_core::chain::Says>,
+    /// The version on the site newer than all copies of a row (by its newest copy), read then too.
+    pub(crate) versions_newest: std::collections::HashMap<i64, String>,
     pub(crate) picked: std::collections::HashSet<i64>,
     pub(crate) picked_anchor: Option<i64>,
     /// Newer versions shows only this kind.
@@ -241,7 +249,11 @@ impl App {
                     Err(e) => errors.push(format!("{e:#}")),
                 }
             }
-            let mut msg = format!("Removed {removed} copies from {} galleries.", fixed.len());
+            let mut msg = format!(
+                "Removed {removed} cop{} from {}.",
+                if removed == 1 { "y" } else { "ies" },
+                galleries(fixed.len())
+            );
             if different > 0 {
                 msg.push_str(&format!(" {different} pages the same size as another but different pictures were left alone."));
             }
@@ -407,7 +419,11 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
             }
             None => (folders.clone(), files),
         };
-        confirm_all(app, ui.ctx(), &some, n);
+        // Look-alike copies (one gallery, from its details) are not the same files.
+        let alike = rows
+            .iter()
+            .any(|r| some.contains(&r.gallery_id) && r.checked == Checked::Similar);
+        confirm_remove(app, ui.ctx(), &some, n, alike);
     }
 
     egui::CentralPanel::default().show(ui, |ui| {
@@ -420,9 +436,9 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if !app.doubles.removing.is_empty() {
                 crate::widgets::spinner(ui);
-                ui.label(format!("Removing copies ({} galleries)…", app.doubles.removing.len()));
+                ui.label(format!("Removing copies ({})…", galleries(app.doubles.removing.len())));
             } else if ui
-                .add_enabled(!folders.is_empty(), egui::Button::new(format!("Remove copies in all folders ({})", folders.len())))
+                .add_enabled(!folders.is_empty(), egui::Button::new(format!("Remove copies in all folders{}", count(folders.len()))))
                 .on_hover_text("For every folder gallery whose copies are identical files and that looks like two merged downloads: keep one file of each picture and remove the others, then rescan. Asks first.")
                 .clicked()
             {
@@ -529,10 +545,9 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                 }
                 resp.context_menu(|ui| {
                     let these: Vec<&Doubled> = rows.iter().filter(|x| app.doubles.picked.contains(&x.gallery_id)).collect();
-                    let n = |k: usize| if k > 1 { format!(" ({k})") } else { String::new() };
                     let ids = |list: &[&Doubled]| list.iter().map(|x| x.gallery_id).collect::<Vec<_>>();
                     if these.len() == 1 {
-                        if ui.button("Open in the reader").clicked() {
+                        if ui.button("Read").clicked() {
                             menu = Some((RowMenu::Read, ids(&these)));
                             ui.close();
                         }
@@ -541,11 +556,11 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                             ui.close();
                         }
                     }
-                    if ui.button(format!("Not doubled{}", n(these.len()))).on_hover_text("Off this list until their files change (the copies are meant to be there)").clicked() {
+                    if ui.button(format!("Not doubled{}", crate::widgets::count(these.len()))).on_hover_text("Off this list until their files change (the copies are meant to be there)").clicked() {
                         menu = Some((RowMenu::NotDoubled, ids(&these)));
                         ui.close();
                     }
-                    if ui.button(format!("Select in the library{}", n(these.len()))).clicked() {
+                    if ui.button(format!("Select in the library{}", crate::widgets::count(these.len()))).clicked() {
                         menu = Some((RowMenu::Select, ids(&these)));
                         ui.close();
                     }
@@ -553,7 +568,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                     let removable: Vec<&Doubled> = these.iter().copied().filter(|x| x.kind == KIND_FOLDER && x.checked == Checked::Full).collect();
                     ui.separator();
                     if ui
-                        .add_enabled(!removable.is_empty(), egui::Button::new(format!("Remove copies{}…", n(removable.len()))))
+                        .add_enabled(!removable.is_empty(), egui::Button::new(format!("Remove copies{}…", crate::widgets::count(removable.len()))))
                         .on_hover_text("Folder galleries whose copies are identical files: keep one file of each picture and remove the others, then rescan. Asks first.")
                         .clicked()
                     {
@@ -686,16 +701,8 @@ fn details(app: &mut App, ui: &mut egui::Ui, r: &Doubled) {
         if ui.button("Open folder").clicked() {
             app.open_folder(r.gallery_id);
         }
-        if ui.button("Show in library").clicked() {
-            if let Some(i) = app.ids.iter().position(|g| *g == r.gallery_id) {
-                app.selected = Some(i);
-                app.reveal = Some(i);
-                app.anchor = Some(i);
-                app.multi.clear();
-                app.doubles.open = false;
-            } else {
-                app.status = Some("It is hidden by the library's current search or filter.".into());
-            }
+        if ui.button("Show in the library").clicked() {
+            app.show_in_library(r.gallery_id);
         }
         if ui
             .button("Not doubled")
@@ -727,7 +734,7 @@ fn details(app: &mut App, ui: &mut egui::Ui, r: &Doubled) {
         );
     }
     if r.checked == Checked::Similar {
-        ui.colored_label(crate::lookup_ui::WARN, "Look-alike copies are not the same files: check each set side by side (click it below) before removing them. …keep largest files usually keeps the better one.");
+        ui.colored_label(crate::lookup_ui::WARN, "Look-alike copies are not the same files: check each set side by side (click it below) before removing them. Remove copies, keep largest files usually keeps the better one.");
     }
     ui.horizontal_wrapped(|ui| {
         // Once the whole files are found identical, or the pictures compared alike.
@@ -738,24 +745,14 @@ fn details(app: &mut App, ui: &mut egui::Ui, r: &Doubled) {
             ui.label("Removing this gallery's copies…");
         }
         let tip = if r.checked == Checked::Similar {
-            "Keeps one file of each look-alike set and removes the others (to the Recycle Bin, or as the delete queue does on a network share), then rescans. They are not identical files: compare them first"
+            "Keeps one file of each look-alike set and removes the others (to the Recycle Bin, or as the delete queue does on a network share), then rescans. They are not identical files: compare them first. Asks first, and which to keep"
         } else {
-            "Keeps one file of each picture and removes the others that are byte-for-byte the same (to the Recycle Bin, or as the delete queue does on a network share), then rescans"
+            "Keeps one file of each picture and removes the others that are byte-for-byte the same (to the Recycle Bin, or as the delete queue does on a network share), then rescans. Asks first, and which to keep"
         };
-        if ui.add_enabled(folder, egui::Button::new("Remove copies, keep shorter names")).on_hover_text(tip).clicked() {
-            app.remove_copies(vec![r.gallery_id], Keep::ShorterNames);
-        }
-        if ui.add_enabled(folder, egui::Button::new("Keep longer names")).on_hover_text(tip).clicked() {
-            app.remove_copies(vec![r.gallery_id], Keep::LongerNames);
-        }
-        if ui.add_enabled(folder, egui::Button::new("Keep oldest files")).on_hover_text(tip).clicked() {
-            app.remove_copies(vec![r.gallery_id], Keep::Oldest);
-        }
-        if ui.add_enabled(folder, egui::Button::new("Keep newest files")).on_hover_text(tip).clicked() {
-            app.remove_copies(vec![r.gallery_id], Keep::Newest);
-        }
-        if ui.add_enabled(folder, egui::Button::new("Keep largest files")).on_hover_text(tip).clicked() {
-            app.remove_copies(vec![r.gallery_id], Keep::Largest);
+        if ui.add_enabled(folder, egui::Button::new("Remove copies…")).on_hover_text(tip).clicked() {
+            app.doubles.confirm_ids = Some(vec![r.gallery_id]);
+            app.doubles.confirm_all = true;
+            app.doubles.confirm_tick = false;
         }
     });
     if r.kind != KIND_FOLDER {
@@ -1108,42 +1105,62 @@ fn pages_compare(app: &mut App, ui: &mut egui::Ui, r: &Doubled) {
     }
 }
 
-/// "Remove copies in all folders", asked in a window of its own: it changes many
-/// galleries at once.
-fn confirm_all(app: &mut App, ctx: &egui::Context, folders: &[i64], files: i64) {
+/// Removing copies, asked in a window of its own: from one gallery's details, for the ones
+/// picked in the list, or in all folders. Its buttons say which copy of each picture stays.
+fn confirm_remove(app: &mut App, ctx: &egui::Context, folders: &[i64], files: i64, alike: bool) {
     let mut choice: Option<Option<Keep>> = None;
+    let all = app.doubles.confirm_ids.is_none();
     egui::Modal::new(egui::Id::unique("doubles-confirm-all")).show(ctx, |ui| {
         ui.set_max_width(460.0);
-        ui.heading(if app.doubles.confirm_ids.is_some() { format!("Remove copies in {} galleries?", folders.len()) } else { "Remove copies in all folders?".to_string() });
+        ui.heading(if all {
+            "Remove copies in all folders?".to_string()
+        } else if folders.len() == 1 {
+            "Remove copies in this gallery?".to_string()
+        } else {
+            format!("Remove copies in {}?", galleries(folders.len()))
+        });
         ui.add_space(4.0);
+        if let [one] = folders {
+            if let Some(card) = app.card(*one) {
+                ui.label(egui::RichText::new(app.shown_title(&card.g)).strong());
+            }
+        }
         ui.label(format!(
-            "This removes {files} files from {} galleries: in each, one file of every picture stays and the others, byte-for-byte the same, go to the Recycle Bin (on a network share, as the delete queue removes galleries). Then the library is scanned again.",
-            folders.len()
+            "This removes {files} file{} from {}: {}one file of every picture stays and the others, {}, go to the Recycle Bin (on a network share, as the delete queue removes galleries). Then the library is scanned again.",
+            if files == 1 { "" } else { "s" },
+            galleries(folders.len()),
+            if folders.len() == 1 { "" } else { "in each, " },
+            if alike { "which look alike but are not the same files" } else { "byte-for-byte the same" },
         ));
         ui.add_space(4.0);
-        if app.doubles.confirm_ids.is_none() {
+        if all {
             ui.weak("Only galleries whose copies are identical files and look like two merged downloads are included; sets that seem to repeat pictures on purpose are left out. That is a guess from names and times: look through the list first.");
         }
         ui.add_space(8.0);
-        ui.checkbox(&mut app.doubles.confirm_tick, format!("Yes, remove the copies in all {} galleries", folders.len()));
+        let tick = match folders.len() {
+            1 => "Yes, remove the copies in this gallery".to_string(),
+            n if all => format!("Yes, remove the copies in all {}", galleries(n)),
+            n => format!("Yes, remove the copies in these {}", galleries(n)),
+        };
+        ui.checkbox(&mut app.doubles.confirm_tick, tick);
         ui.add_space(8.0);
         let ok = app.doubles.confirm_tick;
-        ui.horizontal(|ui| {
-            if ui.add_enabled(ok, egui::Button::new("Remove, keep shorter names")).clicked() {
-                choice = Some(Some(Keep::ShorterNames));
-            }
-            if ui.add_enabled(ok, egui::Button::new("Remove, keep longer names")).clicked() {
-                choice = Some(Some(Keep::LongerNames));
-            }
-        });
-        ui.horizontal(|ui| {
-            if ui.add_enabled(ok, egui::Button::new("Remove, keep oldest files")).clicked() {
-                choice = Some(Some(Keep::Oldest));
-            }
-            if ui.add_enabled(ok, egui::Button::new("Remove, keep newest files")).clicked() {
-                choice = Some(Some(Keep::Newest));
-            }
-        });
+        for pair in [
+            &[("shorter names", Keep::ShorterNames), ("longer names", Keep::LongerNames)][..],
+            &[("oldest files", Keep::Oldest), ("newest files", Keep::Newest)],
+            &[("largest files", Keep::Largest)],
+        ] {
+            ui.horizontal(|ui| {
+                for (what, keep) in pair {
+                    if ui
+                        .add_enabled(ok, egui::Button::new(format!("Remove copies, keep {what}")))
+                        .clicked()
+                    {
+                        choice = Some(Some(*keep));
+                    }
+                }
+            });
+        }
         ui.add_space(8.0);
         if ui.button("Cancel").clicked() {
             choice = Some(None);

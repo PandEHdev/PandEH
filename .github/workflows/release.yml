@@ -31,6 +31,9 @@ jobs:
         run: cargo test --workspace
       - name: Build and zip
         shell: powershell
+        # A build that new versions may replace (crates/app/src/updates.rs).
+        env:
+          PANDEH_RELEASE: 1
         run: powershell -ExecutionPolicy Bypass -File scripts\package.ps1
       - name: Checksum
         shell: bash

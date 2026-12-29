@@ -46,6 +46,7 @@ fn server(answers: Vec<(u16, String)>) -> (String, Arc<Mutex<Vec<(String, String
 
 fn meta(title: &str, pages: i64, lang: &str) -> Metadata {
     Metadata {
+        posted: None,
         id: "1".into(),
         title: title.into(),
         title_jpn: String::new(),
@@ -1185,4 +1186,15 @@ fn the_model_writes_searches_once_when_none_fits() {
         "asked again once it is back"
     );
     assert_eq!(pandeh_lookup::ai_searches_waiting(&conn).unwrap(), 1);
+}
+
+/// Removing PandEH's data clears everything named here from the credential store. (The list
+/// only: the store itself belongs to whoever runs the tests.)
+#[test]
+fn the_ai_checks_key_is_among_the_saved_credentials() {
+    let names = pandeh_lookup::credential_names();
+    assert!(names.contains(&pandeh_lookup::llm::KEY_SITE));
+    for p in pandeh_lookup::providers() {
+        assert!(names.contains(&p.site()) && names.contains(&p.pace_key()));
+    }
 }

@@ -254,7 +254,7 @@ impl Action {
             CycleView => "Next library view style".into(),
             FullNames => "Full names on/off".into(),
             ToggleUnread => "Mark read / unread".into(),
-            OpenFolder => "Open folder in file manager".into(),
+            OpenFolder => "Open folder".into(),
         }
     }
 

@@ -3,11 +3,13 @@
 //! Anything that changes library files happens only after an explicit
 //! confirmation that says what will happen.
 
+use crate::widgets::galleries;
 use crate::{App, Event};
 use eframe::egui::{self, Color32, Key};
 use pandeh_core::pagecache::{self, Prefetch};
 use pandeh_core::trash::{DeleteMode, Queued};
 use pandeh_core::{db, dupes, export, pack, problems, stats, trash};
+use pandeh_lookup::newer::Way;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -68,7 +70,7 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui, page: SettingsPage) {
         }
         SettingsPage::Reader => reader_settings(app, ui),
         SettingsPage::Browser => crate::companion_ui::settings(app, ui),
-        SettingsPage::Downloads => crate::downloads_ui::settings_body(app, ui),
+        SettingsPage::Downloads => crate::downloads_ui::settings_body(app, ui, true),
         SettingsPage::Lookup => crate::lookup_ui::tab(app, ui),
         SettingsPage::DupeChecker => crate::dupes_ui::settings(app, ui),
         SettingsPage::Tools => tools_settings(app, ui),
@@ -179,6 +181,8 @@ pub struct ToolsUi {
     /// Asks the running job to stop (only jobs that look at it: `can_stop`).
     pub cancel: Arc<std::sync::atomic::AtomicBool>,
     pub can_stop: bool,
+    /// What Stop does, for its hover text.
+    stop_tip: &'static str,
 
     pub dupes: Option<Vec<dupes::Group>>,
     /// How many galleries the last duplicate search was for (None: the whole library).
@@ -197,6 +201,11 @@ pub struct ToolsUi {
     pub queued_ids: HashSet<i64>,
     /// Galleries the user hid (internal:hidden): greyed out where they are shown at all.
     pub hidden_ids: HashSet<i64>,
+    /// Galleries the user turned updates off for (internal:updates off).
+    pub updates_off: HashSet<i64>,
+    /// Galleries whose newer versions the user wants as an archive, or image by image,
+    /// whatever Settings say (internal:update by archive, internal:update by images).
+    pub update_ways: HashMap<i64, Way>,
     /// Dupe Checker → Show hidden, until PandEH is closed.
     pub dupes_show_hidden: bool,
     /// What hidden galleries took out of the Dupe Checker's lists, whole, to put back when
@@ -209,9 +218,10 @@ pub struct ToolsUi {
         u64,
         std::collections::HashMap<i64, Vec<crate::organize::Mark>>,
     ),
-    confirm_delete: bool,
-    /// Galleries asked to be deleted now (details panel, right-click), waiting for the confirmation.
-    pub delete_now: Option<Vec<i64>>,
+    /// Galleries asked to be deleted now, waiting for the confirmation.
+    delete_now: Option<DeleteAsk>,
+    /// A wrongly named file asked to be deleted (Problems), waiting for the confirmation.
+    delete_file: Option<problems::Problem>,
     pub share_trash_folder: bool,
     /// Delete queue: delete what has waited longer than `auto_delete_days` (off unless set),
     /// next looked at then.
@@ -228,6 +238,9 @@ pub struct ToolsUi {
     /// The last check of the held originals against their copies.
     pub holding_check: Option<Vec<pack::HeldCheck>>,
     holding_checking: bool,
+    /// The holding area is being listed: which listing (an older one's answer is dropped).
+    holding_listing: Option<u64>,
+    holding_listed: u64,
     confirm_holding: bool,
     confirm_pack_all: bool,
     pub stats: Option<stats::Stats>,
@@ -298,6 +311,27 @@ fn hash_password(salt: &str, password: &str) -> String {
         .to_hex()
         .to_string()
 }
+
+/// The choices of How to update: the way, its internal tag, its label.
+const UPDATE_WAYS: [(Option<Way>, Option<&str>, &str); 3] = [
+    (None, None, "As in Settings"),
+    (
+        Some(Way::Archive),
+        Some(pandeh_core::internal::UPDATE_BY_ARCHIVE),
+        "Archive",
+    ),
+    (
+        Some(Way::Images),
+        Some(pandeh_core::internal::UPDATE_BY_IMAGES),
+        "Image by image",
+    ),
+];
+
+/// Hover text of How to update, wherever it is.
+pub const UPDATE_WAY_TIP: &str = "How newer versions are downloaded where that happens by itself (Settings → Downloads), within the limits set there: the archive, or only the pages your copy doesn't have. The newer version keeps the choice. internal:update_by_images and internal:update_by_archive in the search list them";
+
+/// Hover text of Turn off updates, wherever it is.
+pub const UPDATES_TIP: &str = "With updates off, a newer version on the site isn't pointed out or downloaded by itself, and none takes this copy's place unless you say so. Tools → Undo takes it back; internal:updates_off in the search lists them";
 
 impl App {
     pub fn load_tools(&mut self) {
@@ -494,9 +528,51 @@ impl App {
         let hidden = pandeh_core::internal::hidden(&self.conn).unwrap_or_default();
         let back = !self.tools.hidden_ids.is_subset(&hidden);
         self.tools.hidden_ids = hidden;
+        self.tools.updates_off = pandeh_core::internal::updates_off(&self.conn).unwrap_or_default();
+        self.tools.update_ways = UPDATE_WAYS
+            .iter()
+            .filter_map(|(way, mark, _)| Some((way, (*mark)?)))
+            .flat_map(|(way, mark)| {
+                let ids = pandeh_core::internal::marked(&self.conn, mark).unwrap_or_default();
+                ids.into_iter().filter_map(|id| Some((id, (*way)?)))
+            })
+            .collect();
         if back {
             self.unhide_in_dupes();
         }
+    }
+
+    /// The menu entry for `ids`: its label, and whether it turns updates on.
+    pub fn updates_label(&self, ids: &[i64]) -> (&'static str, bool) {
+        let on = !ids.is_empty() && ids.iter().all(|id| self.tools.updates_off.contains(id));
+        (
+            if on {
+                "Turn on updates"
+            } else {
+                "Turn off updates"
+            },
+            on,
+        )
+    }
+
+    /// How to update, for `ids`: None when they are not all set the same.
+    pub fn update_way(&self, ids: &[i64]) -> Option<Option<Way>> {
+        let of = |id: &i64| self.tools.update_ways.get(id).copied();
+        let first = of(ids.first()?);
+        ids.iter().all(|id| of(id) == first).then_some(first)
+    }
+
+    /// The choices of How to update, in a menu: what was picked.
+    pub fn update_way_menu(&self, ui: &mut egui::Ui, ids: &[i64]) -> Option<Option<Way>> {
+        let now = self.update_way(ids);
+        let mut picked = None;
+        for (way, _, label) in UPDATE_WAYS {
+            if ui.radio(now == Some(way), label).clicked() {
+                picked = Some(way);
+                ui.close();
+            }
+        }
+        picked
     }
 
     /// Hide the current gallery or the selection, or show it again when all of it is hidden.
@@ -570,16 +646,107 @@ impl App {
         });
     }
 
+    /// Turn updates off for these galleries, or on again: no newer version is pointed out,
+    /// downloaded by itself or put in their place.
+    pub fn set_updates(&mut self, ctx: &egui::Context, mut ids: Vec<i64>, on: bool) {
+        ids.retain(|id| self.tools.updates_off.contains(id) == on);
+        if ids.is_empty() {
+            return;
+        }
+        if on {
+            self.tools.updates_off.retain(|id| !ids.contains(id));
+        } else {
+            self.tools.updates_off.extend(&ids);
+        }
+        let n = if ids.len() == 1 {
+            "1 gallery".to_string()
+        } else {
+            format!("{} galleries", ids.len())
+        };
+        self.status = Some(if on {
+            format!("Updates are on again for {n}")
+        } else {
+            format!("Updates are off for {n}. Search internal:updates_off to see all that are.")
+        });
+        let (tx, ctx) = (self.events_tx.clone(), ctx.clone());
+        self.worker.run(move |conn| {
+            let summary = format!(
+                "Updates turned {}: {}",
+                if on { "on" } else { "off" },
+                pandeh_core::history::what(conn, &ids)
+            );
+            let done = pandeh_core::history::change_mut(conn, "updates", &summary, &ids, |c| {
+                let t = c.transaction()?;
+                for id in &ids {
+                    pandeh_core::chain::set_updates(&t, *id, on)?;
+                }
+                Ok(t.commit()?)
+            });
+            if let Err(e) = done {
+                pandeh_core::log::warn(
+                    "library",
+                    format!("Turning updates on or off could not be saved: {e:#}"),
+                );
+            }
+            let _ = tx.send(Event::DataChanged);
+            ctx.request_repaint();
+        });
+    }
+
+    /// How newer versions of these galleries are downloaded by themselves: None, as Settings say.
+    pub fn set_update_way(&mut self, ctx: &egui::Context, mut ids: Vec<i64>, way: Option<Way>) {
+        ids.retain(|id| self.tools.update_ways.get(id).copied() != way);
+        let Some((_, mark, label)) = UPDATE_WAYS.into_iter().find(|w| w.0 == way) else {
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        for id in &ids {
+            match way {
+                Some(w) => self.tools.update_ways.insert(*id, w),
+                None => self.tools.update_ways.remove(id),
+            };
+        }
+        self.newer_changed();
+        let n = if ids.len() == 1 {
+            "1 gallery".to_string()
+        } else {
+            format!("{} galleries", ids.len())
+        };
+        self.status = Some(format!("How to update, for {n}: {label}"));
+        let (tx, ctx) = (self.events_tx.clone(), ctx.clone());
+        self.worker.run(move |conn| {
+            let what = pandeh_core::history::what(conn, &ids);
+            let summary = format!("How to update set to {label}: {what}");
+            let done = pandeh_core::history::change_mut(conn, "updates", &summary, &ids, |c| {
+                let t = c.transaction()?;
+                for id in &ids {
+                    pandeh_core::internal::set_update_way(&t, *id, mark)?;
+                }
+                Ok(t.commit()?)
+            });
+            if let Err(e) = done {
+                pandeh_core::log::warn(
+                    "library",
+                    format!("How to update could not be saved: {e:#}"),
+                );
+            }
+            let _ = tx.send(Event::DataChanged);
+            ctx.request_repaint();
+        });
+    }
+
     pub fn tools_holding_checked(&mut self) {
         self.tools.holding_checking = false;
-        self.tools.holding = None;
+        self.tools.forget_holding();
     }
 
     /// Lists shown in the Tools window are re-read after any change.
     pub fn tools_invalidate(&mut self) {
         self.refresh_queued();
         self.tools.problems = None;
-        self.tools.holding = None;
+        self.tools.forget_holding();
         // Kept on screen until the new count is in. (A job still running stays busy: it
         // says when it is done.)
         self.tools.stats_stale = true;
@@ -596,6 +763,7 @@ impl App {
         self.tools.busy = true;
         self.tools.message = None;
         self.tools.can_stop = false;
+        self.tools.stop_tip = STOP_CHECK;
         self.tools.cancel.store(false, Ordering::Relaxed);
         let (tx, ctx, what) = (self.events_tx.clone(), ctx.clone(), what.to_string());
         // Its own thread: a long check must not hold up the library list or the other tools.
@@ -643,7 +811,9 @@ impl App {
         self.worker.run(move |conn| {
             // Newer versions come too, with or without duplicates: the library marks both.
             let groups = dupes::saved(conn).unwrap_or_default();
-            let versions = pandeh_core::versions::find(conn, None).unwrap_or_default();
+            let versions = pandeh_core::versions::find(conn, None)
+                .and_then(|v| pandeh_core::versions::to_newest(conn, v))
+                .unwrap_or_default();
             if !groups.is_empty() || !versions.is_empty() {
                 let _ = tx.send(Event::Dupes(groups, versions));
             }
@@ -682,8 +852,9 @@ impl App {
                 Some(ids) => dupes::find_for(conn, 6, ids),
                 None => dupes::find(conn, 6),
             };
-            let mut versions =
-                pandeh_core::versions::find(conn, only.as_deref()).unwrap_or_default();
+            // Among everything even for a few: the copies between one of them and the newest
+            // have to be known to pair it with that.
+            let mut versions = pandeh_core::versions::find(conn, None).unwrap_or_default();
             // Renamed files too: pages of the same size are read and compared (hashes kept).
             if by_content {
                 let mut each = |n: usize, of: usize| {
@@ -703,6 +874,10 @@ impl App {
                         format!("Matching pages by content failed: {e:#}"),
                     ),
                 }
+            }
+            let mut versions = pandeh_core::versions::to_newest(conn, versions).unwrap_or_default();
+            if let Some(ids) = &only {
+                versions.retain(|v| ids.contains(&v.older) || ids.contains(&v.newer));
             }
             // Look-alike covers are only a start: a few pages inside each pair are compared too.
             let groups = {
@@ -779,7 +954,7 @@ impl App {
         }
         self.tools.holding_check = None;
         self.tools.confirm_holding = false;
-        self.tools.holding = None;
+        self.tools.forget_holding();
         let roots = self.root_paths();
         let total = ids.len();
         let verb = match (pack, unpack) {
@@ -787,82 +962,157 @@ impl App {
             (false, true) => "Unpacking",
             _ => "Packing and unpacking",
         };
-        self.tool_job(ctx, &format!("{verb} {total} galleries"), move |conn| {
-            let (mut ok, mut skipped, mut failed) = (0, 0, Vec::new());
-            let (mut reverse, mut done) = (Vec::new(), Vec::new());
-            for (n, id) in ids.into_iter().enumerate() {
-                let Ok(Some(g)) = pandeh_core::query::gallery(conn, id) else {
+        let what = format!("{verb} {}", crate::widgets::galleries(total));
+        let (stop, tx, ui) = (
+            self.tools.cancel.clone(),
+            self.events_tx.clone(),
+            ctx.clone(),
+        );
+        self.tool_job(ctx, &what.clone(), move |conn| {
+            let _awake = pandeh_core::platform::keep_awake();
+            // What is to be done, and how each is undone: a packed one is unpacked, an
+            // unpacked one packed as it was.
+            let mut plan = Vec::new();
+            for id in &ids {
+                let Ok(Some(g)) = pandeh_core::query::gallery(conn, *id) else {
                     continue;
                 };
-                pandeh_core::log::progress(format!(
-                    "{verb} {} of {total}: {}",
-                    n + 1,
-                    g.folder_name
-                ));
+                let folder = g.kind == pandeh_core::scan::KIND_FOLDER;
+                if !roots.contains_key(&g.root_id)
+                    || !(if folder { pack } else { unpack })
+                    || g.path.is_empty()
+                {
+                    continue;
+                }
+                let undo = if folder {
+                    "unpack".to_string()
+                } else {
+                    g.path
+                        .rsplit_once('.')
+                        .map(|(_, e)| e.to_lowercase())
+                        .unwrap_or_default()
+                };
+                plan.push((*id, undo));
+            }
+            let skipped = total - plan.len();
+            let files = |of: &[(i64, String)]| serde_json::json!({ "pack": of });
+            let all: Vec<i64> = plan.iter().map(|p| p.0).collect();
+            // Written down first: ended halfway (a power cut), what was done can still be undone.
+            let entry = if plan.is_empty() {
+                None
+            } else {
+                match pandeh_core::history::begin_files(conn, &what, &all, files(&plan)) {
+                    Ok(e) => Some(e),
+                    Err(e) => return format!("Could not start {}: {e:#}", verb.to_lowercase()),
+                }
+            };
+            let (mut done, mut failed) = (Vec::new(), Vec::new());
+            let (mut full, mut behind) = (false, false);
+            let mut shown = std::time::Instant::now();
+            for (n, (id, undo)) in plan.iter().enumerate() {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                // Looked up again: it may have been renamed or moved since the start.
+                let Ok(Some(g)) = pandeh_core::query::gallery(conn, *id) else {
+                    continue;
+                };
                 let Some(root) = roots.get(&g.root_id) else {
                     continue;
                 };
                 let folder = g.kind == pandeh_core::scan::KIND_FOLDER;
-                if (folder && !pack) || (!folder && !unpack) || g.path.is_empty() {
-                    skipped += 1;
+                if folder != (undo == "unpack") {
                     continue;
                 }
+                let doing = format!("{verb} {} of {}: {}", n + 1, plan.len(), g.folder_name);
+                pandeh_core::log::progress(doing.clone());
+                let say = |text: &str| {
+                    pandeh_core::log::info("tools", text);
+                    pandeh_core::log::progress(format!("{doing} ({text})"));
+                };
+                let control = pack::Control {
+                    stop: &stop,
+                    say: &say,
+                };
                 let result = if folder {
-                    pack::pack_as(root, &g.path, format.ext_for(conn, id))
+                    let ext = format.ext_for(conn, *id);
+                    pack::pack_steadily(root, &g.path, ext, &control)
                 } else {
-                    pack::unpack(root, &g.path)
+                    pack::unpack_steadily(root, &g.path, &control)
                 };
                 match result {
-                    Ok(_) => {
-                        ok += 1;
-                        // Undone the other way: a packed one unpacked, an unpacked one packed as it was.
-                        let ext = g
-                            .path
-                            .rsplit_once('.')
-                            .map(|(_, e)| e.to_lowercase())
-                            .unwrap_or_default();
-                        reverse.push(serde_json::json!([
-                            id,
-                            if folder { "unpack".to_string() } else { ext }
-                        ]));
-                        done.push(id);
+                    Ok(rel) => {
+                        done.push((*id, undo.clone()));
+                        // Opens from its new place at once; what goes wrong here the scan
+                        // at the end puts right.
+                        if let Err(e) = pandeh_core::scan::repacked(conn, *id, root, &rel) {
+                            behind = true;
+                            pandeh_core::log::warn(
+                                "tools",
+                                format!("{rel} will show after the next scan: {e:#}"),
+                            );
+                        }
                     }
+                    Err(e) if pack::is_stop(&e) => break,
                     Err(e) => {
                         pandeh_core::log::warn(
                             "tools",
                             format!("{verb} {} failed: {e:#}", g.folder_name),
                         );
                         failed.push(format!("{}: {e:#}", g.folder_name));
+                        if pack::is_full(&e) {
+                            full = true;
+                            break;
+                        }
                     }
                 }
+                if shown.elapsed().as_secs() >= 10 {
+                    shown = std::time::Instant::now();
+                    let _ = tx.send(Event::JobDone(Box::new(|app, ctx| {
+                        app.cards.clear();
+                        app.refresh_list(ctx);
+                    })));
+                    ui.request_repaint();
+                }
             }
-            // The index catches up with the new files right away.
-            let _ = pandeh_core::scan::scan_all(conn, &Default::default(), &Default::default());
-            if !done.is_empty() {
-                let did = match (pack, unpack) {
-                    (true, false) => "Packed",
-                    (false, true) => "Unpacked",
-                    _ => "Packed or unpacked",
-                };
-                let summary = format!("{did}: {}", pandeh_core::history::what(conn, &done));
-                let _ = pandeh_core::history::record_files(
-                    conn,
-                    &summary,
-                    &done,
-                    serde_json::json!([]),
-                    serde_json::json!({ "pack": reverse }),
-                );
+            if behind || !failed.is_empty() {
+                let _ = pandeh_core::scan::scan_all(conn, &Default::default(), &Default::default());
             }
             let verb = match (pack, unpack) {
                 (true, false) => "Packed",
                 (false, true) => "Unpacked",
                 _ => "Packed or unpacked",
             };
-            match failed.first() {
-                None => format!("{verb} {ok} galleries ({skipped} skipped)."),
-                Some(first) => format!("{verb} {ok}; {} failed, first: {first}", failed.len()),
+            if let Some(entry) = entry {
+                let ids: Vec<i64> = done.iter().map(|d| d.0).collect();
+                let summary = format!("{verb}: {}", pandeh_core::history::what(conn, &ids));
+                if let Err(e) = entry.finish(conn, &summary, &ids, files(&done)) {
+                    pandeh_core::log::warn("history", format!("{summary}: {e:#}"));
+                }
             }
+            let mut msg = match (full, stop.load(Ordering::Relaxed)) {
+                (true, _) => "Stopped, as the drive is full. ".to_string(),
+                (_, true) => "Stopped. ".to_string(),
+                _ => String::new(),
+            };
+            msg.push_str(&format!("{verb} {}", crate::widgets::galleries(done.len())));
+            let left = plan.len() - done.len() - failed.len();
+            if left > 0 {
+                msg.push_str(&format!(", {left} left as they were"));
+            }
+            if skipped > 0 {
+                msg.push_str(&format!(" ({skipped} skipped)"));
+            }
+            match failed.first() {
+                None => msg.push('.'),
+                Some(first) => {
+                    msg.push_str(&format!("; {} failed, first: {first}", failed.len()));
+                }
+            }
+            msg
         });
+        self.tools.can_stop = true;
+        self.tools.stop_tip = "Stops at once: the gallery being worked on stays as it was, the ones already done are kept and can be undone";
     }
 
     /// Copies of these galleries, with ComicInfo.xml and info.json, to a folder the user picks.
@@ -1295,8 +1545,12 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 ui.horizontal(|ui| {
                     crate::widgets::spinner(ui);
                     ui.label(pandeh_core::log::running().last().map_or("Working…".to_string(), |r| format!("{}…", r.1)));
-                    if app.tools.can_stop && ui.small_button("Stop").on_hover_text("Stops after the file being read; what was found so far is kept").clicked() {
-                        app.tools.cancel.store(true, Ordering::Relaxed);
+                    if app.tools.can_stop {
+                        let stopping = app.tools.cancel.load(Ordering::Relaxed);
+                        let text = if stopping { "Stopping…" } else { "Stop" };
+                        if ui.add_enabled(!stopping, egui::Button::new(text).small()).on_hover_text(app.tools.stop_tip).clicked() {
+                            app.tools.cancel.store(true, Ordering::Relaxed);
+                        }
                     }
                 });
             }
@@ -1760,7 +2014,6 @@ fn left_label(ui: &mut egui::Ui, width: f32, text: egui::RichText, hover: &str) 
 }
 
 fn delete_tab(app: &mut App, ui: &mut egui::Ui) {
-    let ctx = ui.ctx().clone();
     if app.tools.queue.is_none() {
         app.tools.queue = trash::queued(&app.conn).ok();
     }
@@ -1930,7 +2183,7 @@ fn delete_tab(app: &mut App, ui: &mut egui::Ui) {
                     if ui
                         .add_enabled(
                             !app.tools.busy,
-                            egui::Button::new(egui::RichText::new("Delete now").color(WARN)),
+                            egui::Button::new(egui::RichText::new("Delete…").color(WARN)),
                         )
                         .clicked()
                     {
@@ -1953,7 +2206,7 @@ fn delete_tab(app: &mut App, ui: &mut egui::Ui) {
                         !app.tools.busy,
                         egui::Button::new(egui::RichText::new("Delete").color(WARN)).small(),
                     )
-                    .on_hover_text("Delete only this gallery, now")
+                    .on_hover_text("Delete only this gallery now, after asking")
                     .clicked()
                 {
                     delete_one = Some(q.gallery_id);
@@ -1963,92 +2216,25 @@ fn delete_tab(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
         });
-    // Queued already, so no second question: it goes now, as the whole queue would.
+    // Both ask first, in the window every other way of deleting uses.
     if let Some(q) = delete_one.and_then(|id| queue.iter().find(|q| q.gallery_id == id)) {
-        if let Some(root) = roots.get(&q.root_id).cloned() {
-            let (id, name, mode) = (
-                q.gallery_id,
-                names.get(&q.gallery_id).cloned().unwrap_or_default(),
-                trash::mode_for(&root, share_trash),
-            );
-            if app.reader.as_ref().is_some_and(|r| r.g.id == id) {
-                app.close_reader(&ctx);
-            }
-            app.tools.queued_ids.remove(&id);
-            app.status = Some(format!("Deleting {name}…"));
-            let (tx, ctx2) = (app.events_tx.clone(), ctx.clone());
-            app.worker.run(move |conn| {
-                let msg = match trash::delete_gallery(conn, id, &root, mode) {
-                    Ok(()) => format!("Deleted {name}."),
-                    Err(e) => format!("Could not delete {name}: {e:#}"),
-                };
-                pandeh_core::log::info("tools", msg.clone());
-                let _ = tx.send(Event::Deleted(msg));
-                let _ = tx.send(Event::DataChanged);
-                ctx2.request_repaint();
-            });
-        }
+        app.ask_delete_queued(std::slice::from_ref(q), false);
     }
     ui.separator();
-    let permanent = queue
-        .iter()
-        .filter(|q| mode_of(q) == Some(DeleteMode::Permanent))
-        .count();
     let total: u64 = queue.iter().map(|q| q.size_bytes as u64).sum();
-    if !app.tools.confirm_delete {
-        if ui
-            .add_enabled(
-                !app.tools.busy,
-                egui::Button::new(format!("Delete {} galleries ({})", queue.len(), mb(total))),
-            )
-            .clicked()
-        {
-            app.tools.confirm_delete = true;
-        }
-    } else {
-        if permanent > 0 {
-            ui.colored_label(WARN, format!("{permanent} of these are on a network share and will be deleted PERMANENTLY. They cannot be restored from the Recycle Bin."));
-        }
-        ui.label(format!("{} galleries will be removed from disk and from the library, with their tags and progress.", queue.len()));
-        ui.horizontal(|ui| {
-            if ui
-                .button(egui::RichText::new("Yes, delete them").color(WARN))
-                .clicked()
-            {
-                app.tools.confirm_delete = false;
-                let share_trash = app.tools.share_trash_folder;
-                let jobs: Vec<(i64, PathBuf)> = queue
-                    .iter()
-                    .filter_map(|q| Some((q.gallery_id, roots.get(&q.root_id)?.clone())))
-                    .collect();
-                app.tool_job(
-                    &ctx,
-                    &format!("Deleting {} galleries", jobs.len()),
-                    move |conn| {
-                        let (mut ok, mut failed) = (0, Vec::new());
-                        for (id, root) in jobs {
-                            match trash::delete_gallery(
-                                conn,
-                                id,
-                                &root,
-                                trash::mode_for(&root, share_trash),
-                            ) {
-                                Ok(()) => ok += 1,
-                                Err(e) => failed.push(format!("{e:#}")),
-                            }
-                        }
-                        if failed.is_empty() {
-                            format!("Deleted {ok} galleries.")
-                        } else {
-                            format!("Deleted {ok}; {} failed: {}", failed.len(), failed[0])
-                        }
-                    },
-                );
-            }
-            if ui.button("Cancel").clicked() {
-                app.tools.confirm_delete = false;
-            }
-        });
+    if ui
+        .add_enabled(
+            !app.tools.busy,
+            egui::Button::new(format!(
+                "Delete {} ({})…",
+                galleries(queue.len()),
+                mb(total)
+            )),
+        )
+        .on_hover_text("Everything in the queue, after asking")
+        .clicked()
+    {
+        app.ask_delete_queued(&queue, true);
     }
     if let Some(id) = unmark {
         let summary = format!(
@@ -2078,7 +2264,7 @@ fn problems_tab(app: &mut App, ui: &mut egui::Ui) {
         {
             app.check_extensions(&ctx, None);
         }
-        if ui.add_enabled(!app.tools.busy && !targets.is_empty(), egui::Button::new(format!("Check the selection ({})", targets.len()))).clicked() {
+        if ui.add_enabled(!app.tools.busy && !targets.is_empty(), egui::Button::new(format!("Check the selection{}", crate::widgets::count(targets.len())))).clicked() {
             app.check_extensions(&ctx, Some(targets.clone()));
         }
     });
@@ -2142,7 +2328,6 @@ fn problems_tab(app: &mut App, ui: &mut egui::Ui) {
     let mut dismiss: Vec<problems::Problem> = Vec::new();
     let mut select: Option<Vec<i64>> = None;
     let mut read: Option<i64> = None;
-    let mut remove: Option<problems::Problem> = None;
 
     // The buttons act on the picked rows, or on every row shown when none are picked.
     let picked: Vec<&problems::Problem> = list
@@ -2166,13 +2351,13 @@ fn problems_tab(app: &mut App, ui: &mut egui::Ui) {
     };
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(!app.tools.busy && !scope_fixable.is_empty(), egui::Button::new(format!("Fix {which} ({})", scope_fixable.len())))
+            .add_enabled(!app.tools.busy && !scope_fixable.is_empty(), egui::Button::new(format!("Fix {which}{}", crate::widgets::count(scope_fixable.len()))))
             .on_hover_text("Renames files to their real extension and repairs damaged ones (the original is kept as .bak). A .zip or .cbz is written again with the new names, keeping its date.")
             .clicked()
         {
             fix = scope_fixable.clone();
         }
-        if ui.add_enabled(!app.tools.busy, egui::Button::new(format!("Dismiss {which} ({})", scope.len()))).on_hover_text("Takes them off this list; the files are left as they are").clicked() {
+        if ui.add_enabled(!app.tools.busy, egui::Button::new(format!("Dismiss {which}{}", crate::widgets::count(scope.len())))).on_hover_text("Takes them off this list; the files are left as they are").clicked() {
             dismiss = scope.iter().map(|p| (*p).clone()).collect();
         }
         if !app.tools.problems_picked.is_empty() {
@@ -2306,13 +2491,13 @@ fn problems_tab(app: &mut App, ui: &mut egui::Ui) {
                         if ui
                             .add_enabled(!app.tools.busy && to.is_some(), egui::Button::new(egui::RichText::new("Delete file").color(WARN)).small())
                             .on_hover_text(format!(
-                                "This file can't take its right name ({}): another file has it, most likely the same page twice, which shows as a doubled page. Deletes this wrongly named one ({}), then rescans the gallery",
+                                "This file can't take its right name ({}): another file has it, most likely the same page twice, which shows as a doubled page. Deletes this wrongly named one ({}), then rescans the gallery. Asks first",
                                 p.detail,
                                 to.unwrap_or("its folder is unknown")
                             ))
                             .clicked()
                         {
-                            remove = Some(p.clone());
+                            app.tools.delete_file = Some(p.clone());
                         }
                     }
                 }
@@ -2333,13 +2518,7 @@ fn problems_tab(app: &mut App, ui: &mut egui::Ui) {
                     .iter()
                     .filter(|x| app.tools.problems_picked.contains(&key(x)))
                     .collect();
-                let n = |k: usize| {
-                    if k > 1 {
-                        format!(" ({k})")
-                    } else {
-                        String::new()
-                    }
-                };
+                let n = crate::widgets::count;
                 let can_fix: Vec<problems::Problem> = these
                     .iter()
                     .filter(|x| fixable(x))
@@ -2395,7 +2574,7 @@ fn problems_tab(app: &mut App, ui: &mut egui::Ui) {
     if let Some(gids) = select {
         app.select_in_library(&gids);
     }
-    if let Some(p) = remove {
+    if let Some(p) = delete_file_window(app, &ctx, &roots) {
         if let Some(root) = roots.get(&p.root_id).cloned() {
             let mode = trash::mode_for(&root, app.tools.share_trash_folder);
             app.status = Some(match problems::remove_copy(&app.conn, &p, &root, mode) {
@@ -2513,7 +2692,10 @@ fn pack_tab(app: &mut App, ui: &mut egui::Ui) {
         if ui
             .add_enabled(
                 !targets.is_empty() && !app.tools.busy,
-                egui::Button::new(format!("Pack selection ({})", targets.len())),
+                egui::Button::new(format!(
+                    "Pack selection{}",
+                    crate::widgets::count(targets.len())
+                )),
             )
             .clicked()
         {
@@ -2522,7 +2704,10 @@ fn pack_tab(app: &mut App, ui: &mut egui::Ui) {
         if ui
             .add_enabled(
                 !targets.is_empty() && !app.tools.busy,
-                egui::Button::new(format!("Unpack selection ({})", targets.len())),
+                egui::Button::new(format!(
+                    "Unpack selection{}",
+                    crate::widgets::count(targets.len())
+                )),
             )
             .clicked()
         {
@@ -2537,15 +2722,11 @@ fn pack_tab(app: &mut App, ui: &mut egui::Ui) {
             app.tools.confirm_pack_all = true;
         }
     } else {
-        ui.colored_label(WARN, "This rewrites every loose-image gallery as an archive. The originals go to the holding area and stay there until you empty it, so the library needs about twice its space meanwhile.");
+        ui.colored_label(WARN, "This rewrites every loose-image gallery as an archive. The originals go to the holding area and stay there until you empty it, so the library needs about twice its space meanwhile. Galleries with videos are left out: videos play only from a folder.");
         ui.horizontal(|ui| {
             if ui.button("Yes, pack everything").clicked() {
                 app.tools.confirm_pack_all = false;
-                let all: Vec<i64> = app
-                    .conn
-                    .prepare("SELECT id FROM galleries WHERE missing=0 AND kind=0")
-                    .and_then(|mut st| st.query_map([], |r| r.get(0))?.collect())
-                    .unwrap_or_default();
+                let all = packable(&app.conn, true);
                 job = Some((all, true));
             }
             if ui.button("Cancel").clicked() {
@@ -2559,17 +2740,28 @@ fn pack_tab(app: &mut App, ui: &mut egui::Ui) {
 
     ui.separator();
     ui.strong("Holding area");
-    if app.tools.holding.is_none() {
-        app.tools.holding = Some(roots.values().flat_map(|r| pack::holding(r)).collect());
-    }
-    let held = app.tools.holding.clone().unwrap_or_default();
+    let Some(held) = app.tools.holding.clone() else {
+        if app.tools.busy {
+            ui.weak("Listed once what is running is done.");
+            return;
+        }
+        // Not here: it can be thousands of folders on a network share.
+        if app.tools.holding_listing.is_none() {
+            list_holding(app, &ctx, roots.values().cloned().collect());
+        }
+        ui.horizontal(|ui| {
+            crate::widgets::spinner(ui);
+            ui.weak("Looking at the holding area…");
+        });
+        return;
+    };
     if held.is_empty() {
-        ui.weak("Empty.");
+        ui.weak("No held originals.");
         return;
     }
     ui.label(format!(
-        "{} originals, {}",
-        held.len(),
+        "{}, {}",
+        originals(held.len()),
         mb(held.iter().map(|h| h.1).sum())
     ));
 
@@ -2578,8 +2770,8 @@ fn pack_tab(app: &mut App, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             crate::widgets::spinner(ui);
             ui.label(format!(
-                "Checking {} originals against their copies… (every file of both is read)",
-                held.len()
+                "Checking {} against their copies… (every file of both is read)",
+                originals(held.len())
             ));
         });
         return;
@@ -2607,7 +2799,7 @@ fn pack_tab(app: &mut App, ui: &mut egui::Ui) {
         kept,
         if held.len() > checks.len() {
             format!(
-                " · {} added since the check (not included)",
+                " · {} not checked (not included)",
                 held.len() - checks.len()
             )
         } else {
@@ -2720,21 +2912,21 @@ fn pack_tab(app: &mut App, ui: &mut egui::Ui) {
         });
     ui.horizontal(|ui| {
         if !app.tools.confirm_holding {
-            if ui.add_enabled(!ready.is_empty() && !app.tools.busy, egui::Button::new(format!("Delete {} checked originals", ready.len()))).clicked() {
+            if ui.add_enabled(!ready.is_empty() && !app.tools.busy, egui::Button::new(format!("Delete {} checked", originals(ready.len())))).clicked() {
                 app.tools.confirm_holding = true;
             }
             if ui.add_enabled(!app.tools.busy, egui::Button::new("Check again")).clicked() {
                 start_holding_check(app, &ctx, roots.values().cloned().collect());
             }
         } else {
-            ui.colored_label(WARN, format!("Permanently delete {} originals? Their copies passed the check; the {kept} kept are not touched.", ready.len()));
-            if ui.button(egui::RichText::new("Yes, delete them").color(WARN)).clicked() {
+            ui.colored_label(WARN, format!("Permanently delete {}? What was made from them passed the check; {kept} kept, not touched.", originals(ready.len())));
+            if ui.button(egui::RichText::new("Yes, delete").color(WARN)).clicked() {
                 app.tools.confirm_holding = false;
                 app.tools.holding_check = None;
                 let checks = checks.clone();
                 app.tool_job(&ctx, "Emptying the holding area", move |_| {
                     let r = pack::empty_checked(&checks);
-                    let mut msg = format!("Deleted {} originals, {} freed.", r.deleted, mb(r.freed));
+                    let mut msg = format!("Deleted {}, {} freed.", originals(r.deleted), mb(r.freed));
                     if let Some((name, why)) = r.kept.first() {
                         msg.push_str(&format!(" {} kept, first: {name}: {why}", r.kept.len()));
                     }
@@ -2748,17 +2940,80 @@ fn pack_tab(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
+/// The whole library's folders to pack, without those with videos (which play only from a
+/// folder), or its archives to unpack.
+pub fn packable(conn: &pandeh_core::rusqlite::Connection, folders: bool) -> Vec<i64> {
+    let sql = if folders {
+        "SELECT id FROM galleries g WHERE missing=0 AND kind=0 AND NOT EXISTS
+         (SELECT 1 FROM pages p WHERE p.gallery_id=g.id AND
+          (p.filename LIKE '%.mp4' OR p.filename LIKE '%.webm' OR p.filename LIKE '%.mkv'
+           OR p.filename LIKE '%.mov'))"
+    } else {
+        "SELECT id FROM galleries WHERE missing=0 AND kind=1"
+    };
+    conn.prepare(sql)
+        .and_then(|mut st| st.query_map([], |r| r.get(0))?.collect())
+        .unwrap_or_default()
+}
+
+/// Most checks: see `ToolsUi::stop_tip`.
+const STOP_CHECK: &str = "Stops after the file being read; what was found so far is kept";
+
+impl ToolsUi {
+    /// The holding area has changed: listed again when it is next shown.
+    fn forget_holding(&mut self) {
+        self.holding = None;
+        self.holding_listing = None;
+    }
+}
+
+/// List the held originals with their sizes, in the background.
+fn list_holding(app: &mut App, ctx: &egui::Context, roots: Vec<PathBuf>) {
+    app.tools.holding_listed += 1;
+    let n = app.tools.holding_listed;
+    app.tools.holding_listing = Some(n);
+    let (tx, ctx) = (app.events_tx.clone(), ctx.clone());
+    std::thread::spawn(move || {
+        let held: Vec<(PathBuf, u64)> = roots.iter().flat_map(|r| pack::holding(r)).collect();
+        let _ = tx.send(Event::JobDone(Box::new(move |app, _| {
+            if app.tools.holding_listing == Some(n) {
+                app.tools.holding_listing = None;
+                app.tools.holding = Some(held);
+            }
+        })));
+        ctx.request_repaint();
+    });
+}
+
+/// "1 original", "3 originals".
+fn originals(n: usize) -> String {
+    format!("{n} original{}", if n == 1 { "" } else { "s" })
+}
+
 fn start_holding_check(app: &mut App, ctx: &egui::Context, roots: Vec<PathBuf>) {
     app.tools.busy = true;
     app.tools.holding_checking = true;
     app.tools.confirm_holding = false;
     app.tools.message = None;
+    app.tools.can_stop = true;
+    app.tools.stop_tip =
+        "Stops after the original being read; the ones already checked can be deleted";
+    app.tools.cancel.store(false, Ordering::Relaxed);
+    let stop = app.tools.cancel.clone();
     let (tx, ctx) = (app.events_tx.clone(), ctx.clone());
     std::thread::spawn(move || {
-        let _running =
-            pandeh_core::log::begin("tools", "Checking the held originals against their copies");
-        let checks: Vec<pack::HeldCheck> =
-            roots.iter().flat_map(|r| pack::check_holding(r)).collect();
+        const WHAT: &str = "Checking the held originals against their copies";
+        let _running = pandeh_core::log::begin("tools", WHAT);
+        let _awake = pandeh_core::platform::keep_awake();
+        let held: Vec<_> = roots.iter().map(|r| pack::holding(r)).collect();
+        let total: usize = held.iter().map(Vec::len).sum();
+        let mut checks: Vec<pack::HeldCheck> = Vec::with_capacity(total);
+        for (root, held) in roots.iter().zip(held) {
+            let before = checks.len();
+            checks.extend(pack::check_held(root, held, &stop, &|n| {
+                pandeh_core::log::progress(format!("{WHAT}: {} of {total}", before + n + 1));
+            }));
+        }
         let ready = checks
             .iter()
             .filter(|c| matches!(c.verdict, pack::Verdict::Ready(_)))
@@ -2854,6 +3109,7 @@ fn general_settings(app: &mut App, ui: &mut egui::Ui) {
         app.save_setting("resume_downloads", (app.downloads.resume as u8).to_string());
     }
     crate::whatsnew::setting(app, ui);
+    crate::updates::setting(app, ui);
     ui.horizontal(|ui| {
         ui.label("Graphics card:");
         let mut gpu = app.tools.gpu.clone();
@@ -3531,104 +3787,197 @@ fn section(app: &mut App, ui: &mut egui::Ui, title: &str, topic: &str) {
 impl App {
     /// Ask to delete these galleries now (a confirmation window follows).
     pub fn ask_delete(&mut self, ids: Vec<i64>) {
-        if !ids.is_empty() {
-            self.tools.delete_now = Some(ids);
+        let roots = self.root_paths();
+        let share_trash = self.tools.share_trash_folder;
+        let mut rows = Vec::new();
+        for gid in ids {
+            let Some(card) = self.card(gid) else { continue };
+            let Some(root) = roots.get(&card.g.root_id).cloned() else {
+                continue;
+            };
+            rows.push(DeleteRow {
+                gid,
+                name: self.shown_title(&card.g),
+                size: card.g.size_bytes as u64,
+                mode: trash::mode_for(&root, share_trash),
+                root,
+            });
+        }
+        if !rows.is_empty() {
+            self.tools.delete_now = Some(DeleteAsk { rows, queue: false });
+        }
+    }
+
+    /// The same for galleries in the delete queue: one of them, or the `whole` queue.
+    fn ask_delete_queued(&mut self, list: &[Queued], whole: bool) {
+        let roots = self.root_paths();
+        let share_trash = self.tools.share_trash_folder;
+        let mut rows = Vec::new();
+        for q in list {
+            let Some(root) = roots.get(&q.root_id).cloned() else {
+                continue;
+            };
+            let name = self
+                .card(q.gallery_id)
+                .map_or_else(|| q.title.clone(), |c| self.shown_title(&c.g));
+            rows.push(DeleteRow {
+                gid: q.gallery_id,
+                name,
+                size: q.size_bytes as u64,
+                mode: trash::mode_for(&root, share_trash),
+                root,
+            });
+        }
+        if rows.is_empty() {
+            self.tools.message =
+                Some("Nothing to delete: the library folder isn't known any more.".into());
+        } else {
+            self.tools.delete_now = Some(DeleteAsk { rows, queue: whole });
         }
     }
 }
 
-/// The confirmation for deleting galleries straight away, from the details panel or the
-/// right-click menu: what goes, and where (the Recycle Bin, or on a network share as the
+/// Galleries waiting for a yes in the delete window, as they were when it was asked.
+struct DeleteAsk {
+    rows: Vec<DeleteRow>,
+    /// The whole delete queue: it runs as a tool's job, with its progress in Tools.
+    queue: bool,
+}
+
+struct DeleteRow {
+    gid: i64,
+    name: String,
+    size: u64,
+    root: PathBuf,
+    mode: DeleteMode,
+}
+
+/// The two buttons every window that deletes files ends with: Some(true) to delete.
+fn delete_buttons(ui: &mut egui::Ui) -> Option<bool> {
+    let mut choice = None;
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        if ui
+            .button(egui::RichText::new("Yes, delete").color(WARN))
+            .clicked()
+        {
+            choice = Some(true);
+        }
+        ui.add_space(24.0);
+        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+            choice = Some(false);
+        }
+    });
+    choice
+}
+
+/// Delete them, one after another, and say how it went.
+fn delete_all(conn: &pandeh_core::rusqlite::Connection, rows: Vec<DeleteRow>) -> (bool, String) {
+    let (mut ok, mut failed) = (0, Vec::new());
+    for r in rows {
+        match trash::delete_gallery(conn, r.gid, &r.root, r.mode) {
+            Ok(()) => ok += 1,
+            Err(e) => failed.push(format!("{e:#}")),
+        }
+    }
+    if failed.is_empty() {
+        (true, format!("Deleted {}.", galleries(ok)))
+    } else {
+        (
+            false,
+            format!("Deleted {ok}; {} failed: {}", failed.len(), failed[0]),
+        )
+    }
+}
+
+/// The confirmation for deleting galleries, from the details panel, the right-click menu or
+/// the delete queue: what goes, and where (the Recycle Bin, or on a network share as the
 /// delete queue's setting says).
 pub fn delete_window(app: &mut App, ctx: &egui::Context) {
-    let Some(ids) = app.tools.delete_now.clone() else {
+    let Some(ask) = app.tools.delete_now.take() else {
         return;
     };
-    let roots = app.root_paths();
-    let share_trash = app.tools.share_trash_folder;
-    let mut rows: Vec<(i64, String, u64, PathBuf, trash::DeleteMode)> = Vec::new();
-    for &gid in &ids {
-        let Some(card) = app.card(gid) else { continue };
-        let Some(root) = roots.get(&card.g.root_id).cloned() else {
-            continue;
-        };
-        let mode = trash::mode_for(&root, share_trash);
-        rows.push((
-            gid,
-            app.shown_title(&card.g),
-            card.g.size_bytes as u64,
-            root,
-            mode,
-        ));
-    }
-    let mut choice: Option<bool> = None;
-    egui::Modal::new(egui::Id::unique("delete-now")).show(ctx, |ui| {
+    let rows = &ask.rows;
+    let choice = egui::Modal::new(egui::Id::unique("delete-now")).show(ctx, |ui| {
         ui.set_max_width(480.0);
-        let total: u64 = rows.iter().map(|r| r.2).sum();
-        ui.heading(if rows.len() == 1 { "Delete this gallery?".to_string() } else { format!("Delete {} galleries?", rows.len()) });
+        let total: u64 = rows.iter().map(|r| r.size).sum();
+        ui.heading(if rows.len() == 1 {
+            "Delete this gallery?".to_string()
+        } else {
+            format!("Delete {}?", galleries(rows.len()))
+        });
         ui.add_space(4.0);
-        for (_, name, size, _, _) in rows.iter().take(8) {
-            ui.label(format!("{name}  ({})", mb(*size)));
+        for r in rows.iter().take(8) {
+            ui.label(format!("{}  ({})", r.name, mb(r.size)));
         }
         if rows.len() > 8 {
             ui.weak(format!("… and {} more", rows.len() - 8));
         }
         ui.add_space(6.0);
-        let permanent = rows.iter().filter(|r| r.4 == trash::DeleteMode::Permanent).count();
-        let to_share_trash = rows.iter().filter(|r| r.4 == trash::DeleteMode::TrashFolder).count();
+        let permanent = rows
+            .iter()
+            .filter(|r| r.mode == DeleteMode::Permanent)
+            .count();
+        let to_share_trash = rows
+            .iter()
+            .filter(|r| r.mode == DeleteMode::TrashFolder)
+            .count();
         if permanent > 0 {
-            ui.colored_label(WARN, format!("{permanent} of these are on a network share and will be deleted PERMANENTLY: they cannot be restored from the Recycle Bin."));
+            let what = if rows.len() == 1 {
+                "It is on a network share".to_string()
+            } else {
+                format!("{permanent} of these are on a network share")
+            };
+            ui.colored_label(
+                WARN,
+                format!(
+                    "{what} and will be deleted PERMANENTLY: no restoring from the Recycle Bin."
+                ),
+            );
         }
         if to_share_trash > 0 {
-            ui.label(format!("{to_share_trash} on a network share go to its hidden trash folder (emptied after {} days).", trash::TRASH_DAYS));
+            let what = if rows.len() == 1 {
+                "It is on a network share and goes".to_string()
+            } else {
+                format!("{to_share_trash} on a network share go")
+            };
+            ui.label(format!(
+                "{what} to the share's hidden trash folder (emptied after {} days).",
+                trash::TRASH_DAYS
+            ));
         }
         if permanent + to_share_trash < rows.len() {
             ui.label("The files go to the Recycle Bin.");
         }
-        ui.weak(format!("Removed from the library with their tags and reading progress. {}", mb(total)));
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.button(egui::RichText::new("Delete").color(WARN)).clicked() {
-                choice = Some(true);
-            }
-            ui.add_space(24.0);
-            if ui.button("Cancel").clicked() {
-                choice = Some(false);
-            }
-        });
+        ui.weak(format!(
+            "Removed from the library with {} tags and reading progress. {}",
+            if rows.len() == 1 { "its" } else { "their" },
+            mb(total)
+        ));
+        delete_buttons(ui)
     });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        choice = Some(false);
-    }
-    match choice {
+    match choice.inner {
         Some(true) => {
-            app.tools.delete_now = None;
+            let DeleteAsk { rows, queue } = ask;
             // A gallery being read is closed first.
-            if app.reader.as_ref().is_some_and(|r| ids.contains(&r.g.id)) {
+            let open = app.reader.as_ref().map(|r| r.g.id);
+            if rows.iter().any(|r| Some(r.gid) == open) {
                 app.close_reader(ctx);
             }
-            for id in &ids {
-                app.tools.queued_ids.remove(id);
+            let what = format!("Deleting {}", galleries(rows.len()));
+            if queue {
+                app.tool_job(ctx, &what, move |conn| delete_all(conn, rows).1);
+                return;
             }
-            let jobs: Vec<(i64, PathBuf, trash::DeleteMode)> =
-                rows.into_iter().map(|r| (r.0, r.3, r.4)).collect();
-            app.status = Some(format!("Deleting {} galleries…", jobs.len()));
+            for r in &rows {
+                app.tools.queued_ids.remove(&r.gid);
+            }
+            app.status = Some(format!("{what}…"));
             let (tx, ctx2) = (app.events_tx.clone(), ctx.clone());
             app.worker.run(move |conn| {
-                let (mut ok, mut failed) = (0, Vec::new());
-                for (id, root, mode) in jobs {
-                    match trash::delete_gallery(conn, id, &root, mode) {
-                        Ok(()) => ok += 1,
-                        Err(e) => failed.push(format!("{e:#}")),
-                    }
-                }
-                let msg = if failed.is_empty() {
-                    format!("Deleted {ok} galler{}.", if ok == 1 { "y" } else { "ies" })
-                } else {
-                    format!("Deleted {ok}; {} failed: {}", failed.len(), failed[0])
-                };
+                let (all, msg) = delete_all(conn, rows);
                 pandeh_core::log::add(
-                    if failed.is_empty() {
+                    if all {
                         pandeh_core::log::Level::Info
                     } else {
                         pandeh_core::log::Level::Warn
@@ -3641,9 +3990,49 @@ pub fn delete_window(app: &mut App, ctx: &egui::Context) {
                 ctx2.request_repaint();
             });
         }
-        Some(false) => app.tools.delete_now = None,
-        None => {}
+        Some(false) => {}
+        None => app.tools.delete_now = Some(ask),
     }
+}
+
+/// The same question for a wrongly named file (Problems → Delete file): the file to delete,
+/// once the answer is yes.
+fn delete_file_window(
+    app: &mut App,
+    ctx: &egui::Context,
+    roots: &std::collections::HashMap<i64, PathBuf>,
+) -> Option<problems::Problem> {
+    let p = app.tools.delete_file.take()?;
+    let mode = roots
+        .get(&p.root_id)
+        .map(|r| trash::mode_for(r, app.tools.share_trash_folder))?;
+    let choice = egui::Modal::new(egui::Id::unique("delete-file")).show(ctx, |ui| {
+        ui.set_max_width(480.0);
+        ui.heading("Delete this file?");
+        ui.add_space(4.0);
+        ui.label(&p.filename);
+        ui.weak(&p.title);
+        ui.add_space(6.0);
+        match mode {
+            DeleteMode::Permanent => {
+                ui.colored_label(WARN, "It is on a network share and will be deleted PERMANENTLY: no restoring from the Recycle Bin.");
+            }
+            DeleteMode::TrashFolder => {
+                ui.label(format!("It is on a network share and goes to the share's hidden trash folder (emptied after {} days).", trash::TRASH_DAYS));
+            }
+            DeleteMode::RecycleBin => {
+                ui.label("The file goes to the Recycle Bin.");
+            }
+        }
+        ui.weak(format!("{} stays, and the gallery is scanned again.", p.detail));
+        delete_buttons(ui)
+    });
+    match choice.inner {
+        Some(true) => return Some(p),
+        Some(false) => {}
+        None => app.tools.delete_file = Some(p),
+    }
+    None
 }
 
 /// Settings → Data folder: where the database, thumbnails, page cache, logs and backups are,
@@ -3683,14 +4072,7 @@ pub fn data_folder_settings(app: &mut App, ui: &mut egui::Ui) {
                 )
                 .clicked()
             {
-                if let Ok(exe) = std::env::current_exe() {
-                    // --restarted: it waits for this one to close rather than showing it.
-                    let _ = std::process::Command::new(exe)
-                        .args(std::env::args_os().skip(1))
-                        .arg("--restarted")
-                        .spawn();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+                app.restart(&ctx);
             }
             if ui.button("Cancel the move").clicked() {
                 pandeh_core::paths::cancel_move();
@@ -3999,7 +4381,7 @@ fn bench_tab(app: &mut App, ui: &mut egui::Ui) {
 /// Settings → Remove PandEH's data: always the last setting.
 fn remove_data_settings(app: &mut App, ui: &mut egui::Ui) {
     ui.strong("Remove PandEH's data");
-    ui.weak("Deletes PandEH's own files from this computer: its data folder (the database, thumbnails, page cache, logs, backups, upscalers) and its saved sign-ins. Your library folders and galleries are never touched. Delete pandeh.exe yourself afterwards.");
+    ui.weak("Deletes PandEH's own files from this computer: its data folder (the database, thumbnails, page cache, logs, backups, upscalers), its saved sign-ins and the AI check's API key. Your library folders and galleries are never touched. Delete pandeh.exe yourself afterwards.");
     // Red, like the other ways of deleting: it removes everything PandEH keeps (after asking).
     let red =
         egui::Button::new(egui::RichText::new("Remove PandEH's data").color(egui::Color32::WHITE))
@@ -4052,7 +4434,8 @@ pub fn remove_data_window(app: &mut App, ctx: &egui::Context) {
         let size = *size.lock().unwrap_or_else(|e| e.into_inner());
         ui.label(format!("The data folder: {}  ({})", dir.display(), size.map_or("measuring…".to_string(), mb)));
         ui.weak("    the database (tags, ratings, reading progress, collections, settings), thumbnails, page cache, logs, backups, upscalers");
-        ui.label("The saved sign-ins (E-Hentai, ExHentai, HentaiNexus) in Windows Credential Manager");
+        ui.label("In Windows Credential Manager: the saved sign-ins (E-Hentai, ExHentai, Koakuma, HentaiNexus) and the AI check's API key");
+        ui.weak("    every copy of PandEH on this Windows account shares these, portable ones too: the others lose them as well");
         let location = pandeh_core::paths::location_file();
         if location.exists() {
             ui.label(format!("The note of where the data folder is: {}", location.display()));
@@ -4096,10 +4479,9 @@ pub fn remove_data_window(app: &mut App, ctx: &egui::Context) {
         r.0 = typed;
     }
     if go {
-        // Sign-ins now; the folder once this window has closed (the database is open until then).
-        for p in pandeh_lookup::providers() {
-            let _ = pandeh_lookup::net::set_session(p.site(), "");
-            let _ = pandeh_lookup::net::set_session(p.pace_key(), "");
+        // Sign-ins and the API key now; the folder once this window has closed (the database is open until then).
+        for name in pandeh_lookup::credential_names() {
+            let _ = pandeh_lookup::net::set_session(name, "");
         }
         let location = pandeh_core::paths::location_file();
         let standard = pandeh_core::paths::standard_dir();
@@ -4189,9 +4571,9 @@ impl App {
                 }
             }
             let msg = if failed == 0 {
-                format!("Deleted {ok} galleries that waited in the delete queue over {days} days.")
+                format!("Deleted {} that waited in the delete queue over {days} days.", galleries(ok))
             } else {
-                format!("Deleted {ok} galleries that waited in the delete queue over {days} days; {failed} could not be deleted.")
+                format!("Deleted {} that waited in the delete queue over {days} days; {failed} could not be deleted.", galleries(ok))
             };
             pandeh_core::log::info("tools", msg.clone());
             let _ = tx.send(Event::Deleted(msg));

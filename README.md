@@ -70,7 +70,8 @@ It's a single Windows program, written in Rust with a GPU-drawn interface (egui)
 **Privacy**
 - An optional launch password, a panic key (F12) that hides the window at once, and blurred thumbnails (Ctrl+B).
 - Nothing it picks or opens is added to Windows' Recent items.
-- Offline by default: no telemetry and no update checks. The network is used only by what you switch on or start: the lookup, downloads, the AI check and installing an upscaler.
+- Offline by default: no telemetry. The network is used only by what you switch on or start: the lookup, downloads, the AI check, installing an upscaler, and looking for a new version of PandEH.
+- Your GP is spent only if you turn on downloading newer versions by itself, and never past the limits you set there.
 - Your library files are never changed except by tools you run: delete, rename, pack/unpack and the repair tools. Tags and progress live in the index, not in your gallery folders.
 
 ## Getting started
@@ -96,7 +97,7 @@ On first start, a short setup walks through library folders, online lookup, sign
 
 App data (index, thumbnails, page cache, backups, logs) lives in `%LOCALAPPDATA%\PandEH`. A file named `portable` beside the executable moves it to a `data` folder there instead.
 
-**To update**, quit PandEH, put the new `pandeh.exe` in place of the old one and start it. Your data stays as it is, but an older version may not open it afterwards, so export or back up first if you might go back. PandEH doesn't look for updates itself. **To remove it**, use **Settings → Remove PandEH's data**, then delete the program. Your galleries aren't touched.
+**To update**, use **Look now** in **Settings → General**, or tick **Look for new versions of PandEH once a day** there (off by default). A new version is installed only when you say so, after its SHA-256 is checked against the one GitHub lists. By hand: quit PandEH, put the new `pandeh.exe` in place of the old one and start it. Your data stays as it is, but an older version may not open it afterwards, so export or back up first if you might go back. **To remove it**, use **Settings → Remove PandEH's data**, then delete the program. Your galleries aren't touched.
 
 ## Problems and ideas
 

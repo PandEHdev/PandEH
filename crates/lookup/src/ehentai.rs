@@ -416,6 +416,7 @@ fn parse_listing(seg: &str, c: &Candidate) -> Option<Metadata> {
         }
     }
     Some(Metadata {
+        posted: None,
         id: c.id.clone(),
         title: c.title.clone(),
         title_jpn: String::new(),
@@ -608,6 +609,127 @@ fn first_bytes(s: &str, max: usize) -> &str {
     &s[..cut]
 }
 
+/// What an archive costs, as its page says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Price {
+    Free,
+    Gp(i64),
+}
+
+/// The original archive as archiver.php offers it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArchiveOffer {
+    pub price: Price,
+    /// The GP there is, where the page says.
+    pub funds: Option<i64>,
+    /// Where asking for it goes, and what is sent.
+    pub action: String,
+    pub form: String,
+}
+
+/// "1,234 GP" or "Free!". Nothing else is a price: not Credits, not "N/A".
+fn price(text: &str) -> Option<Price> {
+    let t = text.trim();
+    if t.eq_ignore_ascii_case("free!") || t.eq_ignore_ascii_case("free") {
+        return Some(Price::Free);
+    }
+    number(t.strip_suffix("GP")?).map(Price::Gp)
+}
+
+/// Digits with commas between them.
+fn number(t: &str) -> Option<i64> {
+    let t = t.trim();
+    (t.starts_with(|c: char| c.is_ascii_digit())
+        && t.bytes().all(|b| b.is_ascii_digit() || b == b','))
+    .then(|| t.replace(',', "").parse().ok())?
+}
+
+/// A link to this gallery's archive page on this site, and nowhere else.
+fn own_archiver(url: &str, host: &str, gid: i64) -> Option<String> {
+    let url = html_unescape(url);
+    let own = format!("https://{host}/archiver.php?");
+    let url = match url.strip_prefix('/') {
+        Some(rest) => format!("https://{host}/{rest}"),
+        None => url,
+    };
+    let query = url.strip_prefix(&own)?;
+    query
+        .split('&')
+        .any(|p| p == format!("gid={gid}"))
+        .then_some(url)
+}
+
+/// Archive Download's page, from the link on the gallery's page.
+pub fn archiver_url(html: &str, host: &str, gid: i64) -> Option<String> {
+    let at = html.find("/archiver.php?")?;
+    let start = html[..at].rfind(['\'', '"', '(', ' '])? + 1;
+    let end = at + html[at..].find(['\'', '"', ')', ' '])?;
+    own_archiver(&html[start..end], host, gid)
+}
+
+/// What the archive page asks for the original archive. The price is the last thing in bold
+/// before that archive's own button; when that isn't a price, there is no offer.
+pub fn archive_offer(html: &str, page: &str) -> Option<ArchiveOffer> {
+    let host = page.split('/').nth(2)?;
+    let gid = page
+        .split(['?', '&'])
+        .find_map(|p| p.strip_prefix("gid=")?.parse().ok())?;
+    let mut from = 0;
+    while let Some(i) = html[from..].find("<form") {
+        let start = from + i;
+        let end = start + html[start..].find("</form>")?;
+        let form = &html[start..end];
+        let input = |name: &str| {
+            form.split("<input").skip(1).find_map(|i| {
+                let i = i.split('>').next()?;
+                (attr(i, "name").as_deref() == Some(name)).then(|| attr(i, "value"))?
+            })
+        };
+        if input("dltype").as_deref() != Some("org") {
+            from = end;
+            continue;
+        }
+        let before = &html[from..start];
+        let bold = &before[before.rfind("<strong>")? + 8..];
+        let price = price(&html_unescape(bold.split("</strong>").next()?))?;
+        let action = match attr(form.split('>').next()?, "action") {
+            Some(a) if !a.is_empty() => own_archiver(&a, host, gid)?,
+            _ => page.to_string(),
+        };
+        // "Current Funds: 12,345 GP", before both archives. ExHentai's page doesn't say, and
+        // its price must not be taken for it.
+        let shown = page_text(&html[..start], usize::MAX);
+        let funds = shown.split_once("Current Funds").and_then(|(_, t)| {
+            let t = t.split("GP").next()?.trim_end();
+            let digits = t.trim_end_matches(|c: char| c.is_ascii_digit() || c == ',');
+            number(&t[digits.len()..])
+        });
+        let check = input("dlcheck").unwrap_or_else(|| "Download Original Archive".into());
+        return Some(ArchiveOffer {
+            price,
+            funds,
+            action,
+            form: format!("dltype=org&dlcheck={}", url_encode(&check)),
+        });
+    }
+    None
+}
+
+/// The archive server's link in the page that follows: a link, or where its script goes.
+pub fn archive_link(html: &str) -> Option<String> {
+    html.split(['"', '\'']).map(html_unescape).find(|u| {
+        u.strip_prefix("https://")
+            .or_else(|| u.strip_prefix("http://"))
+            .and_then(|r| r.split_once('/'))
+            .is_some_and(|(host, path)| {
+                host.split(':')
+                    .next()
+                    .is_some_and(|h| h.ends_with(".hath.network"))
+                    && path.starts_with("archive/")
+            })
+    })
+}
+
 pub fn parse_gallery_pages(html: &str) -> Result<GalleryPages, Failure> {
     let mut pages = Vec::new();
     let mut rest = html;
@@ -699,6 +821,7 @@ pub fn parse_gdata(body: &str) -> Result<Vec<Metadata>, Failure> {
                 parent,
             });
             Some(Metadata {
+                posted: int(&m["posted"]).filter(|t| *t > 0).map(|t| t * 1000),
                 id: gid.to_string(),
                 versions,
                 origin: None,

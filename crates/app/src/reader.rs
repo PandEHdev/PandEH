@@ -1301,9 +1301,10 @@ impl App {
             return;
         };
         let mut act = 0;
+        let mut update_way = None;
         let labels = [
-            (1, "Open", Some(Action::OpenSelected)),
-            (2, "Open folder in file manager", Some(Action::OpenFolder)),
+            (1, "Read", Some(Action::OpenSelected)),
+            (2, "Open folder", Some(Action::OpenFolder)),
             (3, "Copy path", None),
             (4, "Details", Some(Action::ToggleDetails)),
         ];
@@ -1353,8 +1354,8 @@ impl App {
             // The workflow's order first: look up, then duplicates and newer versions, then doubled pages.
             let tools: Vec<(i32, String, bool, &str)> = vec![
                 (16, "Look up online".into(), true, "Queues them for the online metadata lookup and starts it"),
-                (10, "Find Duplicate Galleries".into(), true, "Galleries anywhere in the library with the same files (names and sizes) or a look-alike cover, and newer versions of these (Dupe Checker)"),
-                (17, "Check Duplicate Images".into(), true, "Pages in a gallery more than once: checks these now, lists them with any copies, and says why one is not listed (Dupe Checker → Doubled pages)"),
+                (10, "Duplicate galleries".into(), true, "Galleries anywhere in the library with the same files (names and sizes) or a look-alike cover, and newer versions of these (Dupe Checker)"),
+                (17, "Doubled pages".into(), true, "Pages in a gallery more than once: checks these now, lists them with any copies, and says why one is not listed (Dupe Checker → Doubled pages)"),
                 (11, "Check file extensions".into(), true, "Reads the first bytes of each page to find files with the wrong extension"),
                 pack_entry,
                 (14, "Export copies with metadata".into(), true, "Copies with ComicInfo.xml and info.json to a folder you choose; the originals are not touched"),
@@ -1368,6 +1369,20 @@ impl App {
             }
             // Last, apart from the rest, against slips.
             ui.separator();
+            let (updates, updates_on) = self.updates_label(&scope);
+            let updates = if scope.len() == 1 { updates.to_string() } else { format!("{updates} for {} galleries", scope.len()) };
+            if ui.button(updates).on_hover_text(crate::tools::UPDATES_TIP).clicked() {
+                act = if updates_on { 20 } else { 19 };
+                ui.close();
+            }
+            if !updates_on {
+                let menu = ui.menu_button("How to update", |ui| self.update_way_menu(ui, &scope));
+                menu.response.on_hover_text(crate::tools::UPDATE_WAY_TIP);
+                if let Some(Some(way)) = menu.inner {
+                    update_way = Some(way);
+                    ui.close();
+                }
+            }
             let all_hidden = scope.iter().all(|id| self.tools.hidden_ids.contains(id));
             let hide = if all_hidden { "Unhide" } else { "Hide" };
             let hide = if scope.len() == 1 { hide.to_string() } else { format!("{hide} {} galleries", scope.len()) };
@@ -1385,6 +1400,9 @@ impl App {
             }
         });
         let ctx = resp.ctx.clone();
+        if update_way.is_some() {
+            act = 21;
+        }
         match act {
             1 => self.open_gallery(idx),
             2 => self.open_folder(gid),
@@ -1404,6 +1422,8 @@ impl App {
             6 => self.reset_page(&ctx, scope),
             5 => self.ask_delete(scope),
             7 | 8 => self.hide_ids(&ctx, scope, act == 7),
+            19 | 20 => self.set_updates(&ctx, scope, act == 20),
+            21 => self.set_update_way(&ctx, scope, update_way.flatten()),
             11 => {
                 self.check_extensions(&ctx, Some(scope));
                 self.open_tool(crate::tools::Tab::Problems);
@@ -1841,7 +1861,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let mut goto_target: Option<usize> = None;
             if let Some(text) = &mut r.goto {
                 let mut close = false;
+                let mut open = true;
                 egui::Window::new("Go to page")
+                    .open(&mut open)
                     .collapsible(false)
                     .resizable(false)
                     .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -1867,7 +1889,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                             close = true;
                         }
                     });
-                if close {
+                if close || !open {
                     r.goto = None;
                 }
             } else if app.org.quick_tag.is_none() && !app.shortcuts.open {
@@ -1984,7 +2006,7 @@ fn menu_bar(app: &mut App, ui: &mut egui::Ui) {
     let mut own_window = false;
     egui::Panel::top("reader_menu").show(ui, |ui| {
         ui.horizontal(|ui| {
-            if ui.button("Library").on_hover_text(app.bindings.with_key("Back to the library", Action::Back)).clicked() {
+            if ui.button("Library").on_hover_text(app.bindings.with_key("Back to library", Action::Back)).clicked() {
                 act = Some(Action::Back);
             }
             if ui
@@ -2061,9 +2083,10 @@ fn menu_bar(app: &mut App, ui: &mut egui::Ui) {
                 menu_item(ui, &app.bindings, favorite, "Favorite", Action::ToggleFavorite, &mut act);
                 menu_item(ui, &app.bindings, false, if unread { "Mark read" } else { "Mark unread" }, Action::ToggleUnread, &mut act);
                 menu_item(ui, &app.bindings, false, "Add a tag", Action::QuickTag, &mut act);
-                menu_item(ui, &app.bindings, false, "Open folder in file manager", Action::OpenFolder, &mut act);
+                menu_item(ui, &app.bindings, false, "Open folder", Action::OpenFolder, &mut act);
                 ui.separator();
-                menu_item(ui, &app.bindings, app.reader.as_ref().is_some_and(|r| app.tools.hidden_ids.contains(&r.g.id)), "Hidden", Action::HideGallery, &mut act);
+                let hidden = app.reader.as_ref().is_some_and(|r| app.tools.hidden_ids.contains(&r.g.id));
+                menu_item(ui, &app.bindings, false, if hidden { "Unhide" } else { "Hide" }, Action::HideGallery, &mut act);
                 menu_item(ui, &app.bindings, false, "Mark for deletion", Action::MarkDelete, &mut act);
             });
             if ui.button("Tools").on_hover_text(app.bindings.with_key("Tools", Action::Tools)).clicked() {

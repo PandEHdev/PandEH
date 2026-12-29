@@ -777,3 +777,19 @@ fn a_folder_date_set_back_brings_date_added_back_but_new_pages_do_not_move_it() 
     assert_eq!(r.updated, 1);
     assert!((added(&conn) - want).abs() < 1000);
 }
+
+#[test]
+fn a_folder_inside_another_is_told_by_the_paths() {
+    let inside = pandeh_core::scan::is_inside;
+    assert!(inside("/books/library", "/books/library"));
+    assert!(inside("/books/library/", "/books/library/unread/new"));
+    assert!(!inside("/books/library", "/books/library 2"));
+    assert!(!inside("/books/library", "/books"));
+    #[cfg(windows)]
+    {
+        assert!(inside(r"P:\Library", r"p:\library\Unread\"));
+        assert!(inside(r"P:\", "P:/Unread"));
+        assert!(inside(r"\\server\share", r"\\SERVER\share\Unread"));
+        assert!(!inside(r"P:\Library", r"C:\Library"));
+    }
+}

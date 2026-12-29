@@ -20,7 +20,14 @@ the newest release; older ones aren't patched.
 Useful for judging whether something is a problem:
 
 - **The network** is used only by the features you turn on or start: the online lookup,
-  downloads, the AI check and installing an upscaler. There is no telemetry and no update check.
+  downloads, the AI check, installing an upscaler, and looking for a new version of PandEH.
+  There is no telemetry.
+- **Updates** are looked for only when asked, or once a day if you turn that on, and installed
+  only on a click. The zip comes over HTTPS from this repository's releases, and must match the
+  SHA-256 GitHub lists for it. That guards against a damaged or swapped download, not against
+  someone who can publish releases here; `gh attestation verify` shows where a zip was built.
+- **Your GP** on E-Hentai is spent only by Download newer versions by itself, which is off until
+  you turn it on and held to the limits you set.
 - **Sign-ins and API keys** are kept in the system's credential store (Windows Credential
   Manager), not in the database or the log, and each is sent only to its own site.
 - **The browser companion** talks to PandEH on `127.0.0.1` only. Every request needs a random
