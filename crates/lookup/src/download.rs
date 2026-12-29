@@ -24,6 +24,9 @@ pub const MAX_AT_ONCE: usize = 10;
 /// it allows only so many bytes per gallery ("You have clocked too many
 /// downloaded bytes on this gallery"), after which even the browser is refused.
 pub const MAX_FAILURES: i64 = 2;
+/// Image by image: how often one picture is asked for again, before the download counts as
+/// having failed once.
+const PICTURE_RETRIES: usize = 2;
 
 /// The archive server's notice that this gallery's download allowance is used up.
 fn limit_reached(page: &str) -> Option<String> {
@@ -34,7 +37,10 @@ fn limit_reached(page: &str) -> Option<String> {
 }
 
 /// Why a download failed for good, with what to do instead.
-fn give_up_message(why: &str) -> String {
+fn give_up_message(why: &str, by_images: bool) -> String {
+    if by_images {
+        return format!("{why}. Stopped after {MAX_FAILURES} tries. The pages fetched so far are kept: Retry carries on from there.");
+    }
     format!(
         "{why}. Stopped after {MAX_FAILURES} tries: each try downloads from the archive server again, and too many use up its allowance for this gallery (\"You have clocked too many downloaded bytes on this gallery\"). Download it by hand in the browser instead (Archive Download on the gallery page), or Retry once more."
     )
@@ -1222,15 +1228,18 @@ fn run(inner: &Inner, id: i64, stop: &AtomicBool) -> Option<String> {
                 return Some(format!("Download failed: {name}: {why}"));
             }
             Err(Stop::Retry(why)) => {
-                let why = give_up_message(&why);
+                let why = give_up_message(&why, mode == BY_IMAGES);
                 let _ = conn.execute(
                     "UPDATE downloads SET state='failed', failures=?3, error=?2 WHERE id=?1",
                     params![id, why, MAX_FAILURES],
                 );
                 L::warn("download", format!("{name} failed: {why}"));
-                return Some(format!(
-                    "Download failed: {name}: download it by hand in the browser"
-                ));
+                let then = if mode == BY_IMAGES {
+                    "Retry carries on where it stopped"
+                } else {
+                    "download it by hand in the browser"
+                };
+                return Some(format!("Download failed: {name}: {then}"));
             }
             Err(Stop::Fail(why)) => {
                 let _ = conn.execute(
@@ -1839,6 +1848,70 @@ fn fetch_images(
         list_pages(old)
     })?;
     over(&quota)?;
+    // One picture, from the page that shows it: (the file, its extension, whether it is the original).
+    let picture = |page: &crate::SitePage,
+                   viewer: &str,
+                   img: &str|
+     -> std::result::Result<(Vec<u8>, String, bool), Stop> {
+        // The original file when that is chosen and the page offers one ("Download original":
+        // only when what it shows is resized), signed in; else the picture shown.
+        let original = if s.image_originals {
+            crate::ehentai::original_url(viewer)
+        } else {
+            None
+        };
+        let body = match &original {
+            Some(o) => inner.fetch.open_signed(o, cookie.as_deref()),
+            None => inner.fetch.open(img, 0),
+        }
+        .map_err(|e| Stop::Retry(format!("page {}: {e:#}", page.page)))?;
+        if body.status != 200 {
+            return Err(Stop::Retry(format!(
+                "page {}: the image server answered HTTP {}",
+                page.page, body.status
+            )));
+        }
+        let mut data = Vec::new();
+        body.reader
+            .take(512 << 20)
+            .read_to_end(&mut data)
+            .map_err(|e| Stop::Retry(format!("page {}: {e}", page.page)))?;
+        if data.is_empty() || pandeh_core::formats::sniff(&data).is_none() {
+            // An original can be refused with a page instead (GP, a limit): said, not retried.
+            if original.is_some() {
+                let text = crate::ehentai::page_text(
+                    &String::from_utf8_lossy(&data[..data.len().min(64 * 1024)]),
+                    160,
+                );
+                return Err(Stop::Fail(format!(
+                    "page {}: the site sent this instead of the original: \"{text}\"",
+                    page.page
+                )));
+            }
+            return Err(Stop::Retry(format!(
+                "page {}: the image server sent something that is not a picture",
+                page.page
+            )));
+        }
+        // An original keeps its own name and format; a shown picture the format it came in.
+        let ext_of = |name: &str| {
+            name.rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+                .filter(|e| {
+                    !e.is_empty() && e.len() <= 4 && e.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+        };
+        let ext = match &original {
+            Some(_) => ext_of(&page.name),
+            None => img
+                .split(['?', '#'])
+                .next()
+                .and_then(|u| u.rsplit('/').next())
+                .and_then(ext_of),
+        }
+        .unwrap_or_else(|| "jpg".into());
+        Ok((data, ext, original.is_some()))
+    };
     // Saved as "<page>-<original name>" (the extension the picture came in): in order, and
     // recognisable on a retry.
     // Listed once, not for each page: a big folder on a network share takes a while each time.
@@ -1879,81 +1952,47 @@ fn fetch_images(
         );
         over(&quota)?;
         wait()?;
-        let viewer = get(&format!(
+        let mut viewer_url = format!(
             "https://{}/s/{}/{}-{}",
             url.split('/').nth(2).unwrap_or("e-hentai.org"),
             page.code,
             c.id,
             page.page
-        ))?;
-        let Some(img) = crate::ehentai::image_url(&viewer) else {
-            return Err(Stop::Fail(format!(
-                "page {} shows no picture: \"{}\"",
-                page.page,
-                crate::ehentai::page_text(&viewer, 160)
-            )));
-        };
-        if crate::ehentai::is_limit_image(&img) {
-            let counts = LimitHit::record(conn, "the limit picture", fetched);
-            return Err(Stop::Fail(format!("the site's image limit is reached (it showed its limit picture at page {} of {count}, {counts}); Retry carries on from there later", page.page)));
-        }
-        // The original file when that is chosen and the page offers one ("Download original":
-        // only when what it shows is resized), signed in; else the picture shown.
-        let original = if s.image_originals {
-            crate::ehentai::original_url(&viewer)
-        } else {
-            None
-        };
-        let body = match &original {
-            Some(o) => inner.fetch.open_signed(o, cookie.as_deref()),
-            None => inner.fetch.open(&img, 0),
-        }
-        .map_err(|e| Stop::Retry(format!("page {}: {e:#}", page.page)))?;
-        if body.status != 200 {
-            return Err(Stop::Retry(format!(
-                "page {}: the image server answered HTTP {}",
-                page.page, body.status
-            )));
-        }
-        let mut data = Vec::new();
-        body.reader
-            .take(512 << 20)
-            .read_to_end(&mut data)
-            .map_err(io)?;
-        if data.is_empty() || pandeh_core::formats::sniff(&data).is_none() {
-            // An original can be refused with a page instead (GP, a limit): said, not retried.
-            if original.is_some() {
-                let text = crate::ehentai::page_text(
-                    &String::from_utf8_lossy(&data[..data.len().min(64 * 1024)]),
-                    160,
-                );
+        );
+        let mut tries = 0;
+        let (data, ext, original) = loop {
+            let viewer = get(&viewer_url)?;
+            let Some(img) = crate::ehentai::image_url(&viewer) else {
                 return Err(Stop::Fail(format!(
-                    "page {}: the site sent this instead of the original: \"{text}\"",
-                    page.page
+                    "page {} shows no picture: \"{}\"",
+                    page.page,
+                    crate::ehentai::page_text(&viewer, 160)
                 )));
+            };
+            if crate::ehentai::is_limit_image(&img) {
+                let counts = LimitHit::record(conn, "the limit picture", fetched);
+                return Err(Stop::Fail(format!("the site's image limit is reached (it showed its limit picture at page {} of {count}, {counts}); Retry carries on from there later", page.page)));
             }
-            return Err(Stop::Retry(format!(
-                "page {}: the image server sent something that is not a picture",
-                page.page
-            )));
-        }
-        // An original keeps its own name and format; a shown picture the format it came in.
-        let ext_of = |name: &str| {
-            name.rsplit_once('.')
-                .map(|(_, e)| e.to_ascii_lowercase())
-                .filter(|e| {
-                    !e.is_empty() && e.len() <= 4 && e.bytes().all(|b| b.is_ascii_alphanumeric())
-                })
+            match picture(page, &viewer, &img) {
+                Ok(got) => break got,
+                // As the page's own "reload broken image" does: the picture from another server.
+                Err(Stop::Retry(why)) if tries < PICTURE_RETRIES => {
+                    tries += 1;
+                    L::warn(
+                        "download",
+                        format!("{name}: {why}; trying another image server"),
+                    );
+                    if let Some(from) = crate::ehentai::other_server(&viewer) {
+                        let sep = if viewer_url.contains('?') { '&' } else { '?' };
+                        viewer_url.push_str(&format!("{sep}nl={from}"));
+                    }
+                    for _ in 0..=tries {
+                        wait()?;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         };
-        let ext = match &original {
-            Some(_) => ext_of(&page.name),
-            None => img
-                .split(['?', '#'])
-                .next()
-                .and_then(|u| u.rsplit('/').next())
-                .and_then(ext_of),
-        }
-        .unwrap_or_else(|| "jpg".into());
         let stem = page
             .name
             .rsplit_once('.')
@@ -1969,7 +2008,7 @@ fn fetch_images(
         fetched += 1;
         fetched_here.set(fetched);
         // What it cost (EHWiki): a shown picture 1 hit; an original about 10 per MB of it.
-        let cost = if original.is_some() {
+        let cost = if original {
             original_cost(data.len() as u64)
         } else {
             1.0
@@ -2169,6 +2208,7 @@ pub(crate) fn page_list(
 ) -> std::result::Result<(Vec<crate::SitePage>, i64), Stop> {
     let mut pages: Vec<crate::SitePage> = Vec::new();
     let mut total = 0;
+    let gid = crate::recognise(gallery).map(|(_, c)| c.id.to_string());
     for p in 0.. {
         let list_url = if p == 0 {
             gallery.to_string()
@@ -2176,7 +2216,7 @@ pub(crate) fn page_list(
             format!("{gallery}?p={p}")
         };
         let page = get(&list_url)?;
-        let g = crate::ehentai::parse_gallery_pages(&page).map_err(|_| {
+        let g = crate::ehentai::parse_gallery_pages(&page, gid.as_deref()).map_err(|_| {
             Stop::Fail(format!(
                 "the gallery page could not be read: \"{}\"",
                 crate::ehentai::page_text(&page, 160)
@@ -2280,17 +2320,21 @@ impl CopyHere {
             None => None,
         };
         if let Some((old, total)) = read {
-            let names: std::collections::HashSet<String> =
-                old.iter().map(|p| page_stem(&p.name)).collect();
-            // The whole of it, each page with a name of its own: else no telling which is which.
-            if old.len() == copy.pages.len()
-                && old.len() as i64 == total
-                && names.len() == old.len()
-            {
-                copy.resized = old
-                    .into_iter()
-                    .map(|p| (page_stem(&p.name), p.code))
-                    .collect();
+            // The whole of it, each page with a name of its own: else no telling which is
+            // which. Numbered in front, when the names alone don't say the order (pack_images).
+            if old.len() == copy.pages.len() && old.len() as i64 == total {
+                let by = |name: &dyn Fn(&crate::SitePage) -> String| -> HashMap<String, String> {
+                    old.iter().map(|p| (name(p), p.code.clone())).collect()
+                };
+                let width = old.len().to_string().len();
+                let numbered = by(&|p| format!("{:0width$}_{}", p.page, page_stem(&p.name)));
+                let plain = by(&|p| page_stem(&p.name));
+                let here = |p: &pandeh_core::query::PageRow| page_stem(&p.filename);
+                if copy.pages.iter().all(|p| numbered.contains_key(&here(p))) {
+                    copy.resized = numbered;
+                } else if plain.len() == old.len() {
+                    copy.resized = plain;
+                }
             }
         }
         Ok(Some(copy))
@@ -2449,12 +2493,30 @@ fn pack_images(
     name: &str,
     cbz: bool,
 ) -> Result<PathBuf> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(work)?
+    // Each is "<page>-<name>" (see fetch_images).
+    let mut files: Vec<(i64, String, PathBuf)> = std::fs::read_dir(work)?
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_file() && p.extension().is_some_and(|e| e != "part"))
+        .map(|p| {
+            let full = p.file_name().and_then(|n| n.to_str()).unwrap_or("page");
+            let (n, name) = full.split_once('-').unwrap_or(("", full));
+            (n.parse().unwrap_or(i64::MAX), name.to_string(), p)
+        })
         .collect();
     files.sort();
+    let names = pandeh_core::order::names(
+        &files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                (
+                    if f.0 == i64::MAX { i as i64 + 1 } else { f.0 },
+                    f.1.clone(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
     anyhow::ensure!(!files.is_empty(), "no pictures to pack");
     let tmp = PathBuf::from(format!("{}.tmp", work.display()));
     {
@@ -2462,13 +2524,10 @@ fn pack_images(
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored)
             .large_file(true);
-        for f in &files {
-            // The page number in front kept them in order here; the archive keeps the site's names.
-            let full = f.file_name().and_then(|n| n.to_str()).unwrap_or("page");
-            let shown = full.split_once('-').map_or(full, |(_, rest)| rest);
+        for ((_, _, f), shown) in files.iter().zip(&names) {
             // Dated when it was downloaded.
             zip.start_file(
-                shown,
+                shown.as_str(),
                 opts.last_modified_time(pandeh_core::pack::file_time(f)),
             )?;
             zip.write_all(&std::fs::read(f)?)?;

@@ -838,7 +838,8 @@ pub fn undo(conn: &mut Connection, id: i64) -> Result<String> {
 }
 
 /// Reverse a change on disk: galleries moved back where they were, renamed back, a bulk
-/// rename put back, packed ones unpacked and unpacked ones packed again. Then a scan
+/// rename put back, packed ones unpacked and unpacked ones packed again, pages numbered inside
+/// their archive named as before. Then a scan
 /// brings the index up to date.
 fn undo_files(conn: &mut Connection, files: &Value) -> Result<()> {
     let roots: std::collections::HashMap<i64, std::path::PathBuf> = crate::db::list_roots(conn)?
@@ -897,6 +898,23 @@ fn undo_files(conn: &mut Connection, files: &Value) -> Result<()> {
                 let _ = crate::scan::repacked(conn, gid, root, &rel);
             }
             Err(e) => failed.push(format!("{}: {e:#}", g.folder_name)),
+        }
+    }
+    for gid in files["page_names"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_i64)
+    {
+        let Ok(Some(g)) = crate::query::gallery(conn, gid) else {
+            continue;
+        };
+        let done = match roots.get(&g.root_id) {
+            Some(root) => crate::order::unnumber_pages(conn, gid, root).map(|_| ()),
+            None => Err(anyhow::anyhow!("its folder is offline")),
+        };
+        if let Err(e) = done {
+            failed.push(format!("{}: {e:#}", g.folder_name));
         }
     }
     if packed {

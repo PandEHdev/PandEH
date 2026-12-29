@@ -719,7 +719,13 @@ fn image_by_image_only_the_new_pages_are_fetched() {
     // Originals here (from an archive), then the site's resized pictures (an image download).
     // Then originals again, with the new version's added page a WebP and original files asked
     // for: the old pages stay the JPEGs they are, and only the WebP's original is fetched.
-    for (resized, webp) in [(false, false), (true, false), (false, true)] {
+    // And an image download whose files are numbered, as their names alone don't sort in order.
+    for (resized, webp, names) in [
+        (false, false, ["a.jpg", "b.jpg"]),
+        (true, false, ["a.jpg", "b.jpg"]),
+        (true, false, ["1_a.jpg", "2_b.jpg"]),
+        (false, true, ["a.jpg", "b.jpg"]),
+    ] {
         let (tmp, conn) = library(&[1]);
         let id: i64 = conn
             .query_row("SELECT id FROM galleries", [], |r| r.get(0))
@@ -736,7 +742,7 @@ fn image_by_image_only_the_new_pages_are_fetched() {
         } else {
             originals.to_vec()
         };
-        for (i, (name, data)) in ["a.jpg", "b.jpg"].iter().zip(&mine).enumerate() {
+        for (i, (name, data)) in names.iter().zip(&mine).enumerate() {
             std::fs::write(here.join(name), data).unwrap();
             conn.execute("INSERT INTO pages(gallery_id, idx, filename, width, height, size_bytes, mtime) VALUES (?1, ?2, ?3, 1, 1, ?4, 0)", params![id, i as i64, name, data.len() as i64]).unwrap();
         }
@@ -834,15 +840,15 @@ fn image_by_image_only_the_new_pages_are_fetched() {
             (shown, 1, 0)
         );
         if webp {
-            let names: Vec<String> = zip.file_names().map(|n| n.unwrap().to_string()).collect();
-            let has = |ext: &str| names.iter().filter(|n| n.ends_with(ext)).count();
-            assert_eq!((has(".webp"), has(".jpg")), (1, 2), "{names:?}");
+            let packed: Vec<String> = zip.file_names().map(|n| n.unwrap().to_string()).collect();
+            let has = |ext: &str| packed.iter().filter(|n| n.ends_with(ext)).count();
+            assert_eq!((has(".webp"), has(".jpg")), (1, 2), "{packed:?}");
             let mut new = Vec::new();
             std::io::Read::read_to_end(&mut zip.by_index(0).unwrap(), &mut new).unwrap();
             assert_eq!((new, s.read(full)), (original, 1));
         }
         // The copy here is as it was.
-        assert_eq!(std::fs::read(here.join("a.jpg")).unwrap(), mine[0]);
+        assert_eq!(std::fs::read(here.join(names[0])).unwrap(), mine[0]);
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
     }
 }

@@ -815,7 +815,75 @@ fn a_gallery_downloads_image_by_image_and_stops_at_70_percent_of_the_image_limit
     assert!(q.ends_with(",1"), "{q}");
     drop(mgr);
     closed_in_the_middle_a_big_image_download_carries_on_where_it_was();
+    odd_names_keep_the_page_order_and_a_broken_server_is_passed_over();
     signed_out_an_image_download_stops_at_the_sites_limit_picture();
+}
+
+/// Run after the signed-in case (they share process-wide test settings).
+fn odd_names_keep_the_page_order_and_a_broken_server_is_passed_over() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("index.db");
+    let conn = db::open(&path).unwrap();
+    let dir = tmp.path().join("downloads");
+    let srv = server(Duration::ZERO);
+    {
+        let mut files = srv.files.lock().unwrap();
+        let mut list =
+            String::from("<p class=\"gpc\">Showing 1 - 3 of 3 images</p><div id=\"gdt\">");
+        for (n, name) in [(1u8, "cover"), (2, "1"), (3, "1")] {
+            let page = format!("https://e-hentai.org/s/e1b2c3d4e{n}/8-{n}");
+            list.push_str(&format!(
+                "<a href=\"{page}\"><div title=\"Page {n}: {name}.png\"></div></a>"
+            ));
+            let view = |i: &str| {
+                format!("<img id=\"img\" src=\"https://h.hath.network/{i}.jpg\"><a onclick=\"return nl('4-{n}')\">")
+                    .into_bytes()
+            };
+            // The server first named for page 2 is broken.
+            if n == 2 {
+                files.push((page.clone(), view("broken"), 200));
+                files.push((format!("{page}?nl=4-2"), view("2"), 200));
+                files.push(("https://h.hath.network/broken.jpg".into(), vec![], 503));
+            } else {
+                files.push((page, view(&n.to_string()), 200));
+            }
+            files.push((format!("https://h.hath.network/{n}.jpg"), picture(n), 200));
+        }
+        // A comment with a link to another gallery's picture.
+        list.push_str("</div><div id=\"cdiv\"><a href=\"https://e-hentai.org/s/ffffffffff/5-729\">see</a></div>");
+        files.push((
+            "https://e-hentai.org/g/8/abc8/".into(),
+            list.into_bytes(),
+            200,
+        ));
+        files.push(("https://e-hentai.org/home.php".into(), b"<p>You are currently at <strong>1</strong> towards your account limit of <strong>50,000</strong>.</p>".to_vec(), 200));
+    }
+    let settings = Settings {
+        dir: dir.clone(),
+        at_once: 1,
+        cbz: false,
+        ..Settings::default()
+    };
+    let mgr = Manager::start(path.clone(), srv.clone(), settings, true, |_| {}).unwrap();
+    let url = "https://e-hentai.org/g/8/abc8/";
+    let id = download::add_images(&conn, url, "Eight", "", "", false).unwrap();
+    mgr.wake();
+    let row = || {
+        let all = download::list(&conn).unwrap();
+        all.into_iter().find(|r| r.id == id).unwrap()
+    };
+    wait_for("the download to end", || {
+        ["done", "failed"].contains(&row().state.as_str())
+    });
+    assert_eq!((row().state.as_str(), row().error.as_str()), ("done", ""));
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(row().dest).unwrap()).unwrap();
+    for (i, name) in ["1_cover.jpg", "2_1.jpg", "3_1.jpg"].iter().enumerate() {
+        let mut f = zip.by_index(i).unwrap();
+        assert_eq!(f.name().unwrap(), *name);
+        let mut got = Vec::new();
+        std::io::Read::read_to_end(&mut f, &mut got).unwrap();
+        assert_eq!(got, picture(i as u8 + 1));
+    }
 }
 
 /// Run after the signed-in case (the two share process-wide test settings).

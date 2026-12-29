@@ -3,10 +3,20 @@
 Versions are `MAJOR.MINOR.PATCH`: a minor version for new features, a patch version for
 fixes alone.
 
-## 1.1.1 — Fix
+## 1.1.2 — Image by image downloads
 
+- Fixed: galleries downloaded image by image showed their pages in the wrong order when the
+  site's file names don't sort that way. The files are numbered then, as in the site's own
+  archives. Two pages with the same file name no longer make the download fail.
+- Fixed: a picture linked in a gallery's comments was taken for one of its pages ("page 729
+  shows no picture" in a gallery of 318).
+- Image by image, a picture that doesn't come is asked for from another image server, and a
+  failed download says that Retry carries on with the pages it has.
 - Fixed: a download made image by image into a library folder started one scan after another
   while it ran, which made PandEH sluggish, and was listed as a gallery before it was finished.
+- **Check page order** (Tools → Problems) finds the galleries downloaded image by image that show
+  their pages in the wrong order, and **Fix page order** numbers their files. Nothing is
+  downloaded again, and it can be undone.
 
 ## 1.1.0 — Updates, newer versions and sorting
 

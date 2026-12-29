@@ -730,9 +730,21 @@ pub fn archive_link(html: &str) -> Option<String> {
     })
 }
 
-pub fn parse_gallery_pages(html: &str) -> Result<GalleryPages, Failure> {
+/// What an image page's "Reload broken image" asks for: the picture from another server.
+pub fn other_server(html: &str) -> Option<String> {
+    let (_, rest) = html.split_once("nl('")?;
+    let token = rest.split_once('\'')?.0;
+    let sound = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+    (!token.is_empty() && token.len() <= 40 && token.bytes().all(sound)).then(|| token.to_string())
+}
+
+/// The pages a gallery's page lists. Only its own (`gid`, when known): a comment can link to
+/// a picture of another gallery.
+pub fn parse_gallery_pages(html: &str, gid: Option<&str>) -> Result<GalleryPages, Failure> {
     let mut pages = Vec::new();
-    let mut rest = html;
+    // The thumbnails, between the gallery's data and the comments.
+    let mut rest = html.split_once("id=\"gdt\"").map_or(html, |(_, r)| r);
+    rest = rest.split_once("id=\"cdiv\"").map_or(rest, |(r, _)| r);
     while let Some(i) = rest.find("/s/") {
         rest = &rest[i + 3..];
         let Some((code, tail)) = rest.split_once('/') else {
@@ -744,6 +756,7 @@ pub fn parse_gallery_pages(html: &str) -> Result<GalleryPages, Failure> {
         let Some(page) = tail
             .split_once('"')
             .and_then(|(id, _)| id.rsplit_once('-'))
+            .filter(|(of, _)| gid.is_none_or(|g| g == *of))
             .and_then(|(_, n)| n.parse::<i64>().ok())
         else {
             continue;
@@ -1057,7 +1070,7 @@ impl Provider for EHentai {
         if let Err(f) = check(&r) {
             return Some(Err(f));
         }
-        Some(parse_gallery_pages(&r.body))
+        Some(parse_gallery_pages(&r.body, Some(&c.id.to_string())))
     }
 
     /// The site's file search, by the cover's SHA-1: galleries whose cover is that file,
@@ -1228,6 +1241,32 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_linked_in_a_comment_is_no_page_of_the_gallery() {
+        let link = |of: &str| format!(r#"<a href="https://e-hentai.org/s/0123456789/{of}">"#);
+        let own = format!(r#"{}<div title="Page 1: a.jpg"></div></a>"#, link("77-1"));
+        let html = format!(
+            r#"{}<div id="gdt">{own}</div><div id="cdiv">{}{}</div>"#,
+            link("5-3"),
+            link("5-729"),
+            link("77-2")
+        );
+        let pages = |html: &str| -> Vec<i64> {
+            let g = parse_gallery_pages(html, Some("77")).unwrap();
+            g.pages.iter().map(|p| p.page).collect()
+        };
+        assert_eq!(pages(&html), [1]);
+        // By the gallery's number too, should the page be laid out another way.
+        assert_eq!(pages(&format!("{own}{}", link("5-729"))), [1]);
+    }
+
+    #[test]
+    fn the_reload_link_names_another_server() {
+        let html = r##"<a href="#" onclick="return nl('40000-123456')">Reload broken image</a>"##;
+        assert_eq!(other_server(html).as_deref(), Some("40000-123456"));
+        assert_eq!(other_server("nl('a&b=c')"), None);
+    }
+
+    #[test]
     fn a_page_list_is_never_cut_inside_a_character() {
         // The 600 bytes after a link end inside a character at two of these three lengths.
         for pad in 0..3 {
@@ -1236,7 +1275,7 @@ mod tests {
                 "a".repeat(pad),
                 "ゆ".repeat(400)
             );
-            let g = parse_gallery_pages(&html).unwrap();
+            let g = parse_gallery_pages(&html, None).unwrap();
             assert_eq!(
                 (g.pages.len(), g.pages[0].name.as_str()),
                 (1, format!("{}一.jpg", "a".repeat(pad)).as_str())

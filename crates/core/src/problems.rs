@@ -143,10 +143,88 @@ fn renamed(name: &str, ext: &str) -> String {
     format!("{stem}.{ext}")
 }
 
-/// Give pages inside one .zip/.cbz gallery their real extensions. The archive is written
-/// again beside itself with the entries copied as they are (nothing recompressed), read
-/// back in full, and only then put in the original's place, keeping its date. Returns how
-/// many were renamed and why any were left (a name already taken, an entry not found).
+/// Rename entries of an archive (by their place in it). It is written again beside itself with
+/// the entries copied as they are (nothing recompressed), read back in full, and only then put
+/// in the original's place, keeping its date.
+pub(crate) fn rename_entries(
+    archive: &Path,
+    renames: &std::collections::HashMap<usize, String>,
+) -> Result<()> {
+    let modified = std::fs::metadata(archive)
+        .and_then(|m| m.modified())
+        .with_context(|| format!("reading {}", archive.display()))?;
+    let tmp = crate::platform::temp_beside(archive);
+    let mut src = zip::ZipArchive::new(std::io::BufReader::new(std::fs::File::open(archive)?))?;
+    let count = src.len();
+    let write = |src: &mut zip::ZipArchive<std::io::BufReader<std::fs::File>>| -> Result<()> {
+        let mut out = zip::ZipWriter::new(std::io::BufWriter::new(std::fs::File::create(&tmp)?));
+        out.set_raw_comment(src.comment().to_vec().into_boxed_slice())?;
+        for i in 0..src.len() {
+            let entry = src.by_index_raw(i)?;
+            match renames.get(&i) {
+                Some(new) => out.raw_copy_file_rename(entry, new.as_str())?,
+                None => out.raw_copy_file(entry)?,
+            }
+        }
+        std::io::Write::flush(&mut out.finish()?)?;
+        Ok(())
+    };
+    if let Err(e) = write(&mut src) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.context(format!(
+            "rewriting {} failed; it was left as it was",
+            archive.display()
+        )));
+    }
+    drop(src);
+    // Every entry read back in full (each one's checksum is checked on the way), under the right name.
+    let verify = || -> Result<()> {
+        let mut zip = zip::ZipArchive::new(std::io::BufReader::new(std::fs::File::open(&tmp)?))?;
+        if zip.len() != count {
+            bail!(
+                "the new archive has {} entries instead of {count}",
+                zip.len()
+            );
+        }
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i)?;
+            if let Some(new) = renames.get(&i) {
+                if entry.name()?.replace('\\', "/") != *new {
+                    bail!("{new} was not renamed");
+                }
+            }
+            std::io::copy(&mut entry, &mut std::io::sink())?;
+        }
+        Ok(())
+    };
+    let keep_date = || -> std::io::Result<()> {
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp)?
+            .set_modified(modified)
+    };
+    // On the disk before it takes the place of the only copy.
+    let ready = verify()
+        .and_then(|()| keep_date().map_err(Into::into))
+        .and_then(|()| Ok(crate::platform::sync_file(&tmp)?));
+    if let Err(e) = ready {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.context(format!(
+            "checking the rewritten {} failed; it was left as it was",
+            archive.display()
+        )));
+    }
+    std::fs::rename(&tmp, archive).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::Error::from(e).context(format!(
+            "{} is in use, so it was left as it was",
+            archive.display()
+        ))
+    })
+}
+
+/// Give pages inside one .zip/.cbz gallery their real extensions (`rename_entries`). Returns
+/// how many were renamed and why any were left (a name already taken, an entry not found).
 pub fn fix_archive_extensions(
     conn: &Connection,
     probs: &[Problem],
@@ -161,16 +239,11 @@ pub fn fix_archive_extensions(
         bail!("only wrong extensions in one archive can be fixed together");
     }
     let archive = abs_path(root, &first.gallery_path);
-    let modified = std::fs::metadata(&archive)
-        .and_then(|m| m.modified())
-        .with_context(|| format!("reading {}", archive.display()))?;
-    let tmp = crate::platform::temp_beside(&archive);
     let mut skipped = Vec::new();
     let mut renames: std::collections::HashMap<usize, (String, &Problem)> =
         std::collections::HashMap::new();
-    let count = {
-        let mut src =
-            zip::ZipArchive::new(std::io::BufReader::new(std::fs::File::open(&archive)?))?;
+    {
+        let src = zip::ZipArchive::new(std::io::BufReader::new(std::fs::File::open(&archive)?))?;
         let names: Vec<String> = (0..src.len())
             .map(|i| {
                 src.name_for_index(i)
@@ -201,73 +274,10 @@ pub fn fix_archive_extensions(
         if renames.is_empty() {
             bail!("{}", skipped.join("; "));
         }
-        let write = |src: &mut zip::ZipArchive<std::io::BufReader<std::fs::File>>| -> Result<()> {
-            let mut out =
-                zip::ZipWriter::new(std::io::BufWriter::new(std::fs::File::create(&tmp)?));
-            out.set_raw_comment(src.comment().to_vec().into_boxed_slice())?;
-            for i in 0..src.len() {
-                let entry = src.by_index_raw(i)?;
-                match renames.get(&i) {
-                    Some((new, _)) => out.raw_copy_file_rename(entry, new)?,
-                    None => out.raw_copy_file(entry)?,
-                }
-            }
-            std::io::Write::flush(&mut out.finish()?)?;
-            Ok(())
-        };
-        if let Err(e) = write(&mut src) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.context(format!(
-                "rewriting {} failed; it was left as it was",
-                archive.display()
-            )));
-        }
-        src.len()
-    };
-    // Every entry read back in full (each one's checksum is checked on the way), under the right name.
-    let verify = || -> Result<()> {
-        let mut zip = zip::ZipArchive::new(std::io::BufReader::new(std::fs::File::open(&tmp)?))?;
-        if zip.len() != count {
-            bail!(
-                "the new archive has {} entries instead of {count}",
-                zip.len()
-            );
-        }
-        for i in 0..zip.len() {
-            let mut entry = zip.by_index(i)?;
-            if let Some((new, _)) = renames.get(&i) {
-                if entry.name()?.replace('\\', "/") != *new {
-                    bail!("{new} was not renamed");
-                }
-            }
-            std::io::copy(&mut entry, &mut std::io::sink())?;
-        }
-        Ok(())
-    };
-    let keep_date = || -> std::io::Result<()> {
-        std::fs::File::options()
-            .write(true)
-            .open(&tmp)?
-            .set_modified(modified)
-    };
-    // On the disk before it takes the place of the only copy.
-    let ready = verify()
-        .and_then(|()| keep_date().map_err(Into::into))
-        .and_then(|()| Ok(crate::platform::sync_file(&tmp)?));
-    if let Err(e) = ready {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.context(format!(
-            "checking the rewritten {} failed; it was left as it was",
-            archive.display()
-        )));
     }
-    std::fs::rename(&tmp, &archive).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        anyhow::Error::from(e).context(format!(
-            "{} is in use, so it was left as it was",
-            archive.display()
-        ))
-    })?;
+    let new: std::collections::HashMap<usize, String> =
+        renames.iter().map(|(i, (n, _))| (*i, n.clone())).collect();
+    rename_entries(&archive, &new)?;
     for (new, p) in renames.values() {
         conn.execute(
             "UPDATE pages SET filename=?3 WHERE gallery_id=?1 AND idx=?2",

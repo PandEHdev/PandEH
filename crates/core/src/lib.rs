@@ -19,6 +19,7 @@ pub mod log;
 pub mod lookup_stats;
 pub mod meta;
 pub mod natsort;
+pub mod order;
 pub mod pack;
 pub mod pagecache;
 pub mod pages;

@@ -196,6 +196,8 @@ pub struct ToolsUi {
     /// Tools → Undo: the picked changes, and where a Shift+click range starts.
     pub undo_picked: HashSet<i64>,
     pub undo_anchor: Option<i64>,
+    /// Tools → Problems: galleries found with their pages out of order.
+    pub wrong_order: Option<Vec<i64>>,
     queue: Option<Vec<Queued>>,
     /// Galleries marked for deletion (badge on tiles).
     pub queued_ids: HashSet<i64>,
@@ -1113,6 +1115,135 @@ impl App {
         });
         self.tools.can_stop = true;
         self.tools.stop_tip = "Stops at once: the gallery being worked on stays as it was, the ones already done are kept and can be undone";
+    }
+
+    /// Which image by image downloads show their pages out of order (Tools → Problems).
+    pub fn check_page_order(&mut self, ctx: &egui::Context) {
+        let roots = self.root_paths();
+        let (stop, tx) = (self.tools.cancel.clone(), self.events_tx.clone());
+        self.tool_job(ctx, "Checking page order", move |conn| {
+            let go_on = |n: usize, of: usize| {
+                pandeh_core::log::progress(format!("Checking page order: {n} of {of}"));
+                !stop.load(Ordering::Relaxed)
+            };
+            let (wrong, unread) = match pandeh_core::order::out_of_order(conn, &roots, &go_on) {
+                Ok(found) => found,
+                Err(e) => return format!("Checking page order failed: {e:#}"),
+            };
+            let stopped = if stop.load(Ordering::Relaxed) {
+                "Stopped. "
+            } else {
+                ""
+            };
+            let unread = match unread {
+                0 => String::new(),
+                n => format!(
+                    " {} couldn't be read (see the activity log).",
+                    crate::widgets::galleries(n)
+                ),
+            };
+            let n = wrong.len();
+            let _ = tx.send(Event::JobDone(Box::new(move |app, _| {
+                app.tools.wrong_order = Some(wrong).filter(|w| !w.is_empty());
+            })));
+            match n {
+                0 => format!("{stopped}No pages out of order found.{unread}"),
+                n => format!(
+                    "{stopped}{} with pages in the wrong order.{unread}",
+                    crate::widgets::galleries(n)
+                ),
+            }
+        });
+        self.tools.can_stop = true;
+        self.tools.stop_tip = STOP_CHECK;
+    }
+
+    /// Number the pages of these galleries inside their archives, as one change to undo.
+    fn fix_page_order(&mut self, ctx: &egui::Context, ids: Vec<i64>) {
+        let roots = self.root_paths();
+        let (stop, tx) = (self.tools.cancel.clone(), self.events_tx.clone());
+        self.tool_job(ctx, "Fixing page order", move |conn| {
+            let _awake = pandeh_core::platform::keep_awake();
+            let files = |of: &[i64]| serde_json::json!({ "page_names": of });
+            // Written down first: ended halfway (a power cut), what was done can still be undone.
+            let entry = match pandeh_core::history::begin_files(
+                conn,
+                "Fixing page order",
+                &ids,
+                files(&ids),
+            ) {
+                Ok(e) => e,
+                Err(e) => return format!("Could not start: {e:#}"),
+            };
+            let (mut done, mut failed) = (Vec::new(), Vec::new());
+            for (n, id) in ids.iter().enumerate() {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let name = pandeh_core::history::names(conn, &[*id]);
+                pandeh_core::log::progress(format!(
+                    "Fixing page order: {} of {}: {name}",
+                    n + 1,
+                    ids.len()
+                ));
+                let root = pandeh_core::query::gallery(conn, *id)
+                    .ok()
+                    .flatten()
+                    .and_then(|g| roots.get(&g.root_id));
+                // Not in the library any more: nothing to do.
+                let Some(root) = root else { continue };
+                match pandeh_core::order::number_pages(conn, *id, root) {
+                    Ok(true) => done.push(*id),
+                    Ok(false) => {}
+                    Err(e) => {
+                        pandeh_core::log::warn(
+                            "tools",
+                            format!("Fixing the page order of {name} failed: {e:#}"),
+                        );
+                        failed.push(*id);
+                        if pack::is_full(&e) {
+                            break;
+                        }
+                    }
+                }
+            }
+            let summary = format!(
+                "Fixed the page order: {}",
+                pandeh_core::history::what(conn, &done)
+            );
+            if let Err(e) = entry.finish(conn, &summary, &done, files(&done)) {
+                pandeh_core::log::warn("history", format!("{summary}: {e:#}"));
+            }
+            let stopped = if stop.load(Ordering::Relaxed) {
+                "Stopped. "
+            } else {
+                ""
+            };
+            let mut msg = format!(
+                "{stopped}Fixed the page order of {}.",
+                crate::widgets::galleries(done.len())
+            );
+            if !failed.is_empty() {
+                msg.push_str(&format!(
+                    " {} could not be fixed (see the activity log).",
+                    crate::widgets::galleries(failed.len())
+                ));
+            }
+            let left: Vec<i64> = ids
+                .iter()
+                .filter(|id| !done.contains(id))
+                .copied()
+                .collect();
+            let again = !failed.is_empty() || stop.load(Ordering::Relaxed);
+            let _ = tx.send(Event::JobDone(Box::new(move |app, _| {
+                app.forget_pages(&done);
+                app.tools.problems = None;
+                app.tools.wrong_order = Some(left).filter(|l| again && !l.is_empty());
+            })));
+            msg
+        });
+        self.tools.can_stop = true;
+        self.tools.stop_tip = "Stops after the gallery being worked on; the ones already done are kept and can be undone";
     }
 
     /// Copies of these galleries, with ComicInfo.xml and info.json, to a folder the user picks.
@@ -2248,6 +2379,37 @@ fn delete_tab(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+/// Galleries downloaded image by image before their files were numbered: found, then fixed.
+fn page_order(app: &mut App, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    let idle = !app.tools.busy;
+    let Some(wrong) = app.tools.wrong_order.clone() else {
+        if ui
+            .add_enabled(idle, egui::Button::new("Check page order"))
+            .on_hover_text("Looks for galleries PandEH downloaded image by image whose pages show in the wrong order: up to version 1.1.1, the files weren't numbered when the site's names don't sort in page order. Reads only each archive's list of files.")
+            .clicked()
+        {
+            app.check_page_order(&ctx);
+        }
+        return;
+    };
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(idle, egui::Button::new(format!("Fix page order{}", crate::widgets::count(wrong.len()))))
+            .on_hover_text("Puts the page number in front of each file's name inside the archive, as the site's own archives have it (01_005.jpg). Each archive is written again and checked before it takes the old one's place, and keeps its date; the pictures aren't changed. Can be taken back in Tools → Undo.")
+            .clicked()
+        {
+            app.fix_page_order(&ctx, wrong.clone());
+        }
+        if ui
+            .add_enabled(idle, egui::Button::new("Show in library"))
+            .clicked()
+        {
+            app.select_in_library(&wrong);
+        }
+    });
+}
+
 fn problems_tab(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     if app.tools.problems.is_none() {
@@ -2268,6 +2430,7 @@ fn problems_tab(app: &mut App, ui: &mut egui::Ui) {
             app.check_extensions(&ctx, Some(targets.clone()));
         }
     });
+    page_order(app, ui);
     ui.separator();
     let list: Vec<problems::Problem> = match app.tools.problems_scope.clone() {
         Some(scope) => {

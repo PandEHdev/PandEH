@@ -369,6 +369,11 @@ fn enqueue(ctx: &WorkerCtx, job: Job) {
     let _ = ctx.jobs_tx.send(job);
 }
 
+/// Whether a file of this name is shown as a page that is a picture.
+pub(crate) fn is_picture(name: &str) -> bool {
+    matches!(classify(name), FileKind::Image)
+}
+
 /// One directory listing. Sizes and mtimes come with the listing on Windows,
 /// so this is a single round trip per folder.
 fn list_dir(ctx: &WorkerCtx, rel: &str, mtime: i64) -> Result<DirListing> {

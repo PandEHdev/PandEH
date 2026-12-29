@@ -3772,7 +3772,7 @@ fn a_saved_gallery_page_lists_its_pages_with_image_keys_and_file_names() {
     let Ok(html) = std::fs::read_to_string(dir.join("exh outerhtml gallery.html")) else {
         return;
     };
-    let g = pandeh_lookup::ehentai::parse_gallery_pages(&html).unwrap();
+    let g = pandeh_lookup::ehentai::parse_gallery_pages(&html, None).unwrap();
     // Checked by its shape: what the gallery holds isn't written here.
     assert!(!g.pages.is_empty() && g.total >= g.pages.len() as i64);
     for (i, p) in g.pages.iter().enumerate() {
