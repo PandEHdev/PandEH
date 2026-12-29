@@ -247,10 +247,15 @@ fn order_sql(sort: SortKey, dir: &str) -> (String, String, String) {
     } else {
         String::new()
     };
+    // Then by title. Sorted by that already: not worked out a second time for every gallery.
+    let then = match sort {
+        SortKey::Title => String::new(),
+        _ => format!(", title_key(g.display_title) {dir}"),
+    };
     (
         with,
         join,
-        format!("{nulls}{expr} {dir}, title_key(g.display_title) {dir}, g.display_title COLLATE NOCASE {dir}, g.id {dir}"),
+        format!("{nulls}{expr} {dir}{then}, g.display_title COLLATE NOCASE {dir}, g.id {dir}"),
     )
 }
 

@@ -278,14 +278,19 @@ fn version_buttons(
 const NEWEST: &str = "Download the newest version";
 
 /// Its hover text, for `n` copies compared.
-fn newest_tip(n: usize) -> String {
+fn newest_tip(n: usize, url: &str) -> String {
     let which = if n == 2 {
         "both".into()
     } else {
         format!("all {n}")
     };
+    let how = if crate::organize::on_koakuma(url) {
+        "the companion starts the download by itself, without the pages the newest of them already has"
+    } else {
+        "the companion goes on to the archive choices: pick one, then Download with PandEH"
+    };
     format!(
-        "The site has a version newer than {which} of these copies. Opens it in your browser, where the companion goes on to the archive choices: pick one, then Download with PandEH. \
+        "The site has a version newer than {which} of these copies. Opens it in your browser, where {how}. \
          Once it's in the library, what is yours on them moves to it, and {which} copies go to the delete queue (Tools → Undo takes each back)"
     )
 }
@@ -2304,7 +2309,7 @@ fn versions(app: &mut App, ui: &mut egui::Ui) {
                     let newer: Vec<pandeh_core::versions::Version> = these.iter().filter(|v| !v.contained).cloned().collect();
                     // One row at a time: each opens in the browser.
                     let one = newer.first().filter(|f| newer.iter().all(|v| v.newer == f.newer));
-                    if one.is_some_and(|f| app.doubles.versions_newest.contains_key(&f.newer)) && ui.button(NEWEST).on_hover_text(newest_tip(newer.len() + 1)).clicked() {
+                    if one.and_then(|f| app.doubles.versions_newest.get(&f.newer)).is_some_and(|url| ui.button(NEWEST).on_hover_text(newest_tip(newer.len() + 1, url)).clicked()) {
                         menu = Some((MenuAct::Newest, newer.clone()));
                         ui.close();
                     }
@@ -2420,8 +2425,9 @@ fn versions(app: &mut App, ui: &mut egui::Ui) {
                     }
                     ui.horizontal(|ui| {
                         if !first.contained
-                            && app.doubles.versions_newest.contains_key(&first.newer)
-                            && ui.small_button(NEWEST).on_hover_text(newest_tip(these.len() + 1)).clicked()
+                            && app.doubles.versions_newest.get(&first.newer).is_some_and(|url| {
+                                ui.small_button(NEWEST).on_hover_text(newest_tip(these.len() + 1, url)).clicked()
+                            })
                         {
                             newest = Some(these.clone());
                         }
@@ -2598,8 +2604,9 @@ fn compare(app: &mut App, ui: &mut egui::Ui) {
                     ui.strong(version_heading(&v));
                     ui.weak(version_text(&v));
                     if !v.contained
-                        && app.doubles.versions_newest.contains_key(&v.newer)
-                        && ui.button(NEWEST).on_hover_text(newest_tip(2)).clicked()
+                        && app.doubles.versions_newest.get(&v.newer).is_some_and(|url| {
+                            ui.button(NEWEST).on_hover_text(newest_tip(2, url)).clicked()
+                        })
                     {
                         app.get_newest_for(&ctx, std::slice::from_ref(&v));
                     }

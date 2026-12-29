@@ -5340,6 +5340,109 @@ fn the_newest_version_asked_for_replaces_the_copy_it_was_asked_from() {
 }
 
 #[test]
+fn koakumas_newest_version_is_kept_and_replaces_the_copy_it_was_asked_from() {
+    use pandeh_core::{chain, internal};
+    use pandeh_lookup::companion;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("index.db");
+    let conn = db::open(&path).unwrap();
+    let ids = library(&conn, 4);
+    let url = |n: i64| format!("https://koakuma.moe/g/{n}");
+    db::add_source(&conn, ids[0], &url(10), "schale").unwrap();
+    // One on E-Hentai whose number is lower than any here: never taken for an older version.
+    db::add_source(&conn, ids[2], "https://e-hentai.org/g/5/abc5/", SITE).unwrap();
+    let (port, key) = (free_port(), companion::new_key());
+    let _server = companion::serve(path.clone(), port, key.clone(), |_| {}, |_, _| {}).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let post = |p: &str, body: serde_json::Value| -> (u16, serde_json::Value) {
+        let (status, reply) = http(port, "POST", p, &key, &body.to_string());
+        (status, serde_json::from_str(&reply).unwrap())
+    };
+    let status = |n: i64| post("/api/status", serde_json::json!({"url": url(n)})).1;
+    let newest = |id: i64| chain::newest_on_site(&conn, id).unwrap();
+
+    // Its page lists newer ones: the newest is kept, for the button.
+    assert_eq!(newest(ids[0]), None);
+    post(
+        "/api/status",
+        serde_json::json!({"url": url(10), "newer": [url(30), url(20)]}),
+    );
+    assert_eq!(newest(ids[0]), Some(url(30)));
+    assert_eq!(
+        chain::newer_than_all(&conn, ids[0], &[ids[2]]).unwrap(),
+        Some(url(30))
+    );
+    // Updates off and on again: its marker comes back, though the page count says nothing.
+    chain::set_updates(&conn, ids[0], false).unwrap();
+    chain::set_updates(&conn, ids[0], true).unwrap();
+    assert!(internal::has(&conn, ids[0], internal::NEWER_VERSION).unwrap());
+
+    let now = pandeh_core::now_ms();
+    companion::want_newer(&conn, ids[0], &url(30), now).unwrap();
+    // The same number on E-Hentai is another gallery.
+    let eh = serde_json::json!({"url": "https://e-hentai.org/g/30/abc30/"});
+    assert_eq!(
+        post("/api/status", eh).1["download"],
+        serde_json::Value::Null
+    );
+    let v = status(30);
+    assert_eq!(
+        (
+            v["known"].as_str(),
+            v["id"].as_i64(),
+            v["download"].as_bool()
+        ),
+        (Some("older"), Some(ids[0]), Some(true))
+    );
+    assert_eq!(status(30)["download"], false, "once only");
+    // A newer one still. Never an older one, nor another site's.
+    let to = |to: String| {
+        post(
+            "/api/newest",
+            serde_json::json!({"url": url(30), "newest": to}),
+        )
+        .0
+    };
+    assert_eq!(to(url(20)), 409);
+    assert_eq!(to("https://e-hentai.org/g/40/abc40/".into()), 409);
+    assert_eq!(to(url(40)), 200);
+    assert_eq!(status(40)["download"], true);
+
+    // Once it is here, the old copy goes to the delete queue, and nothing newer is left.
+    db::add_source(&conn, ids[1], &url(40), "schale").unwrap();
+    let marked = companion::mark_replaced(&conn, ids[1], "", 5).unwrap();
+    let queued: Vec<i64> = pandeh_core::trash::queued(&conn)
+        .unwrap()
+        .iter()
+        .map(|q| q.gallery_id)
+        .collect();
+    assert_eq!((marked.len(), queued), (1, vec![ids[0]]));
+    assert_eq!(newest(ids[1]), None);
+    let left: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM settings WHERE key LIKE 'newer_for:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0);
+
+    // The page's previous version, downloaded without the button: replaced too.
+    db::add_source(&conn, ids[3], &url(41), "schale").unwrap();
+    assert_eq!(
+        companion::mark_replaced(&conn, ids[3], &url(40), 6)
+            .unwrap()
+            .len(),
+        1
+    );
+    // Linked to another gallery since: what was said of the first counts no more.
+    chain::set_newest(&conn, ids[2], &url(50), Some(&url(51))).unwrap();
+    assert_eq!(newest(ids[2]), None);
+    db::add_source(&conn, ids[2], &url(50), "schale").unwrap();
+    assert_eq!(newest(ids[2]), Some(url(51)));
+}
+
+#[test]
 fn the_newest_version_asked_for_from_several_copies_replaces_them_all() {
     use pandeh_lookup::companion;
     let tmp = tempfile::tempdir().unwrap();

@@ -1538,6 +1538,8 @@ fn an_older_copy_is_matched_to_koakumas_version_with_its_pages() {
     assert!(has(&conn, old, NEWER_VERSION).unwrap());
     // Its numbers are not E-Hentai's: they stay out of that chain.
     assert!(pandeh_core::chain::place(&conn, old).unwrap().is_none());
+    let newest = |id: i64| pandeh_core::chain::newest_on_site(&conn, id).unwrap();
+    assert_eq!(newest(old).as_deref(), Some("https://koakuma.moe/g/702"));
 
     // The newest one here too: the old one is its older copy.
     let new = gallery(
@@ -1552,6 +1554,7 @@ fn an_older_copy_is_matched_to_koakumas_version_with_its_pages() {
     assert!(has(&conn, old, NEWER_COPY).unwrap() && !has(&conn, old, NEWER_VERSION).unwrap());
     assert!(!has(&conn, new, NEWER_COPY).unwrap() && !has(&conn, new, NEWER_VERSION).unwrap());
     assert_eq!(pandeh_core::chain::superseded(&conn).unwrap(), [(old, new)]);
+    assert_eq!((newest(old), newest(new)), (None, None));
 }
 
 #[test]
@@ -1608,6 +1611,20 @@ fn the_update_check_passes_over_sites_without_versions_and_waits_a_week_for_koak
         pandeh_lookup::queue_update_checks(&conn, clock.0.get() + 1000, 1).unwrap(),
         0
     );
+    // One marked before the newest version's link was kept: asked once more, for the link.
+    conn.execute("DELETE FROM settings WHERE key LIKE 'newest_version:%'", [])
+        .unwrap();
+    for asked in [1, 0] {
+        let now = clock.0.get() + 1000;
+        assert_eq!(
+            pandeh_lookup::queue_update_checks(&conn, now, 1).unwrap(),
+            asked
+        );
+        read_versions(&conn, &clock);
+        assert!(pandeh_core::chain::newest_on_site(&conn, id)
+            .unwrap()
+            .is_some());
+    }
     assert_eq!(
         pandeh_lookup::queue_update_checks(&conn, clock.0.get() + 8 * 86_400_000, 1).unwrap(),
         1

@@ -1198,3 +1198,38 @@ fn the_ai_checks_key_is_among_the_saved_credentials() {
         assert!(names.contains(&p.site()) && names.contains(&p.pace_key()));
     }
 }
+
+#[test]
+fn ai_check_is_off_until_turned_on_unless_it_was_set_up_before() {
+    use pandeh_core::db::{open_in_memory, set_setting};
+    let new = || open_in_memory().unwrap();
+
+    // Never set up, also with the address looked at but no model chosen.
+    let conn = new();
+    assert!(!llm::enabled(&conn));
+    set_setting(&conn, llm::URL_SETTING, llm::DEFAULT_URL).unwrap();
+    set_setting(&conn, llm::MODEL_SETTING, " ").unwrap();
+    assert!(!llm::enabled(&conn));
+    set_setting(&conn, llm::ENABLED_SETTING, "1").unwrap();
+    assert!(llm::enabled(&conn));
+
+    // A model chosen before there was a switch: on, until turned off.
+    let conn = new();
+    set_setting(&conn, llm::MODEL_SETTING, "m").unwrap();
+    assert!(llm::enabled(&conn));
+    set_setting(&conn, llm::ENABLED_SETTING, "0").unwrap();
+    assert!(!llm::enabled(&conn));
+
+    // Suggestions made, the model taken away since.
+    let conn = new();
+    let root =
+        pandeh_core::db::add_root(&conn, "lib", "C:/lib", pandeh_core::db::RootRole::Library)
+            .unwrap();
+    let gid = add_gallery(&conn, root, "a", 24, 0);
+    conn.execute(
+        "INSERT INTO ai_suggestions(gallery_id, task, at) VALUES (?1, 'review', 0)",
+        [gid],
+    )
+    .unwrap();
+    assert!(llm::enabled(&conn));
+}

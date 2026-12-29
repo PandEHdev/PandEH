@@ -3,6 +3,34 @@
 Versions are `MAJOR.MINOR.PATCH`: a minor version for new features, a patch version for
 fixes alone.
 
+## 1.2.0 — Notifications, sidebars and Koakuma
+
+- **Notifications can be chosen** (Settings → General): downloads you added, newer versions downloaded
+  by themselves (off to start with), the online lookup, and bans; and whether they make a sound.
+  Downloads that end one after another are said once, with how many finished and failed, when
+  none has ended for 2 minutes (or as long as you set).
+- **Several downloads at once**: Ctrl or Shift picks more than one on the Downloads page, and Retry,
+  Pause, Resume, Remove from Downloads and Stop and delete act on all of them. Stop and delete
+  asks first, for a single one too, when something was already downloaded.
+- **Export library also carries your tag highlights and the choices for downloading newer
+  versions by itself**, so another computer set up from it has them. Whether that is on doesn't
+  come along, as it can spend GP. Import library adds the highlights a tagset here lacks.
+- **AI check can be turned off, and is off unless you have set it up** (Settings → Tools → Enable AI
+  check). It is experimental; while it is off it isn't on the top bar. If you already chose a
+  model for it, nothing changes until you turn it off, and its suggestions and settings are kept.
+- **Download settings and AI check settings are a sidebar now**, on the left as the library's is,
+  shown and hidden with a button beside Back to library (or the Sidebar key). The settings no
+  longer squeeze the details of the picked download, long lines aren't cut off, and their
+  parts fold away. Hidden to start with on the Downloads page.
+- **Newer versions on Koakuma**: Download the newest version works for Koakuma's galleries too, and
+  the companion starts the download there by itself. Pages your copy already has aren't
+  downloaded again, and once it's in the library the new copy replaces the old one, also when you
+  click Download with PandEH on the newer version's page yourself. Update the companion for this
+  (Settings → Browser companion).
+- Sorting the library by title is a little faster.
+- Fixed: the window stopped answering for about a second after every scan, so after each download
+  too, in a library with many linked galleries.
+
 ## 1.1.2 — Image by image downloads
 
 - Fixed: galleries downloaded image by image showed their pages in the wrong order when the

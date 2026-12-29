@@ -182,7 +182,7 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
         )
         .changed();
     ui.add_enabled_ui(n.on, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             changed |= ui
                 .radio_value(&mut n.rules.way, Way::Archive, "Archive")
                 .on_hover_text("The original archive, paid with your GP within the limits below. Never with Credits, and never when the price can't be read")
@@ -203,7 +203,7 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
                 .changed();
         }
         if archives && n.rules.free_only {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Free archives:");
                 changed |= ui
                     .add(egui::DragValue::new(&mut n.rules.free_gb).range(0..=1000).speed(0.2))
@@ -232,7 +232,7 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
             });
         }
         if archives {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("At most");
                 let mut gb = n.rules.day_bytes as f64 / newer::GB as f64;
                 if ui

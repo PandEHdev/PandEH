@@ -7,6 +7,7 @@
 
 use crate::App;
 use eframe::egui;
+use pandeh_lookup::download::{self, Ended};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -15,8 +16,98 @@ pub use tray::send as send_command;
 /// How long the status bar keeps a notice once the window is in front again.
 const HELD: Duration = Duration::from_secs(12);
 
+/// The most minutes a run of downloads can wait before its notification.
+const QUIET_MAX: u32 = 60;
+/// A ban that stops several downloads is said once in this long.
+const STOP_AGAIN: Duration = Duration::from_secs(600);
+
+/// What a notification is about: each can be turned off (Settings → General → Notifications).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum About {
+    /// Downloads ended (which ones count is settled as they end: `Notify::wants`).
+    Downloads,
+    /// The online lookup's queue is finished, or it rests for the day.
+    Lookup,
+    /// A ban, the end of one, or something else to see to.
+    NeedsYou,
+}
+
+/// Downloads that ended since the last notification about them. They're said together, once
+/// nothing has ended for a while: newer versions are queued one at a time, and a fast archive
+/// is done before the next one is added, so the list is empty after each.
+#[derive(Default)]
+pub struct Ends {
+    ok: usize,
+    failed: usize,
+    last: String,
+    at: Option<Instant>,
+    /// The list was looked at and something still runs: when to look again.
+    look: Option<Instant>,
+    stopped: Option<Instant>,
+}
+
+impl Ends {
+    pub fn add(&mut self, ended: &Ended, now: Instant) {
+        if ended.ok {
+            self.ok += 1;
+        } else {
+            self.failed += 1;
+        }
+        self.last.clone_from(&ended.text);
+        self.at = Some(now);
+        self.look = None;
+    }
+
+    /// How long until they can be said, if there are any (zero: now).
+    fn left(&self, now: Instant, quiet: Duration) -> Option<Duration> {
+        let due = self.look.unwrap_or(self.at? + quiet);
+        Some(due.saturating_duration_since(now))
+    }
+
+    /// What to say about them, which leaves none.
+    fn take(&mut self) -> Ping {
+        let (ok, failed) = (self.ok, self.failed);
+        let last = std::mem::take(&mut self.last);
+        (self.ok, self.failed, self.at, self.look) = (0, 0, None, None);
+        let n = |n: usize| match n {
+            1 => "1 download".to_string(),
+            n => format!("{n} downloads"),
+        };
+        let (title, body) = match (ok, failed) {
+            (ok, 0) => ("Downloads finished", format!("{} finished.", n(ok))),
+            (0, failed) => (
+                "Downloads failed",
+                format!("{} failed (see Downloads).", n(failed)),
+            ),
+            (ok, failed) => (
+                "Downloads finished",
+                format!("{} finished, {failed} failed (see Downloads).", n(ok)),
+            ),
+        };
+        Ping {
+            about: About::Downloads,
+            text: format!("{body} The last: {last}"),
+            title,
+            body,
+            critical: false,
+        }
+    }
+
+    /// Whether a ban stopping a download is still to be said.
+    pub fn stop_is_news(&mut self, now: Instant) -> bool {
+        let news = self
+            .stopped
+            .is_none_or(|at| now.saturating_duration_since(at) >= STOP_AGAIN);
+        if news {
+            self.stopped = Some(now);
+        }
+        news
+    }
+}
+
 /// One thing to tell the user.
 pub struct Ping {
+    pub about: About,
     /// For the status bar (may name galleries).
     pub text: String,
     /// For a Windows notification, which others may see and Windows keeps in its list:
@@ -41,6 +132,17 @@ pub struct Notify {
     pub flash: bool,
     /// Show a Windows notification (off unless switched on).
     pub toast: bool,
+    /// The Windows notification makes its sound.
+    pub sound: bool,
+    /// What to notify about: downloads the user added, newer versions PandEH downloads by
+    /// itself (off unless switched on: there can be hundreds), the lookup, and bans.
+    pub downloads: bool,
+    pub newer: bool,
+    pub lookup: bool,
+    pub needs_you: bool,
+    /// Minutes without another download ending before they're said, together.
+    pub quiet_mins: u32,
+    pub ends: Ends,
     /// Closing the window hides it, PandEH running on in the notification area (off
     /// unless switched on).
     pub to_tray: bool,
@@ -62,12 +164,28 @@ impl Notify {
         Notify {
             flash: true,
             toast: false,
+            sound: true,
+            downloads: true,
+            newer: false,
+            lookup: true,
+            needs_you: true,
+            quiet_mins: 2,
+            ends: Ends::default(),
             to_tray: false,
             hidden: false,
             hide_after: None,
             quitting: false,
             notice: None,
             tray: tray::Tray::new(ctx),
+        }
+    }
+
+    /// Whether this download's end is one to notify about.
+    pub fn wants(&self, ended: &Ended) -> bool {
+        if ended.by_itself {
+            self.newer
+        } else {
+            self.downloads
         }
     }
 
@@ -85,17 +203,51 @@ impl Notify {
 
     /// A Windows notification, whether or not the window is in front (the settings' test).
     pub fn test(&mut self) -> bool {
+        let sound = self.sound;
         self.tray
-            .show("PandEH", "Notifications from PandEH look like this.", false)
+            .show("PandEH", "Notifications from PandEH look like this.", sound)
     }
 }
 
 impl App {
+    /// The downloads that ended, said together once it has been quiet for long enough and
+    /// none of that kind is still to come.
+    pub fn say_downloads_ended(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let quiet = Duration::from_secs(u64::from(self.notify.quiet_mins) * 60);
+        let Some(left) = self.notify.ends.left(now, quiet) else {
+            return;
+        };
+        if !left.is_zero() {
+            ctx.request_repaint_after(left);
+            return;
+        }
+        let more = if self.notify.newer {
+            download::unfinished(&self.conn) > 0
+        } else {
+            download::unfinished_by_hand(&self.conn) > 0
+        };
+        if more {
+            // The next one to end starts the wait afresh; one that is paused or removed doesn't.
+            let again = Duration::from_secs(5);
+            self.notify.ends.look = Some(now + again);
+            ctx.request_repaint_after(again);
+            return;
+        }
+        let ping = self.notify.ends.take();
+        self.ping(ctx, ping);
+    }
+
     /// Tell the user: the status bar always; the taskbar and a Windows notification as set,
     /// and only while PandEH is not in front.
     pub fn ping(&mut self, ctx: &egui::Context, ping: Ping) {
         pandeh_core::log::info("app", format!("Notice: {}", ping.text));
-        let away = ctx.input(|i| i.viewport().focused) != Some(true);
+        let wanted = match ping.about {
+            About::Downloads => true,
+            About::Lookup => self.notify.lookup,
+            About::NeedsYou => self.notify.needs_you,
+        };
+        let away = wanted && ctx.input(|i| i.viewport().focused) != Some(true);
         if away && self.notify.flash {
             let kind = if ping.critical {
                 egui::UserAttentionType::Critical
@@ -107,10 +259,8 @@ impl App {
                 egui::ViewportCommand::RequestUserAttention(kind),
             );
         }
-        if away
-            && self.notify.toast
-            && !self.notify.tray.show(ping.title, &ping.body, ping.critical)
-        {
+        let sound = self.notify.sound;
+        if away && self.notify.toast && !self.notify.tray.show(ping.title, &ping.body, sound) {
             pandeh_core::log::warn("app", "The Windows notification could not be shown");
         }
         self.notify.notice = Some(Notice {
@@ -128,6 +278,17 @@ impl App {
             pandeh_core::db::get_setting(&self.conn, "notify_toast").is_some_and(|s| s == "1");
         self.notify.to_tray =
             pandeh_core::db::get_setting(&self.conn, "close_to_tray").is_some_and(|s| s == "1");
+        let get = |key: &str| pandeh_core::db::get_setting(&self.conn, key);
+        let on = |key: &str| get(key).is_none_or(|s| s == "1");
+        self.notify.sound = on("notify_sound");
+        self.notify.downloads = on("notify_downloads");
+        self.notify.newer = get("notify_newer").is_some_and(|s| s == "1");
+        self.notify.lookup = on("notify_lookup");
+        self.notify.needs_you = on("notify_needs_you");
+        self.notify.quiet_mins = get("notify_quiet_mins")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2)
+            .min(QUIET_MAX);
     }
 
     /// Closes PandEH for good, even with "Keep running in the notification area" on.
@@ -182,7 +343,7 @@ impl App {
             );
             // Said once, so it does not look as if PandEH quit.
             if pandeh_core::db::get_setting(&self.conn, "close_to_tray_told").is_none() {
-                self.notify.tray.show("PandEH is still running", "Downloads and the online lookup carry on. Click the icon here to open PandEH; right-click it to quit.", false);
+                self.notify.tray.show("PandEH is still running", "Downloads and the online lookup carry on. Click the icon here to open PandEH; right-click it to quit.", true);
                 self.save_setting("close_to_tray_told", "1".into());
             }
         }
@@ -224,7 +385,7 @@ impl App {
 
 /// Settings → General → Notifications.
 pub fn settings(app: &mut App, ui: &mut egui::Ui) {
-    ui.weak("When a download or the online lookup ends, or a site stops it (a ban), while PandEH is not in front. The status bar says what it was about when you come back.");
+    ui.weak("Only while PandEH is not in front. The status bar says what it was about when you come back.");
     if ui
         .checkbox(&mut app.notify.flash, "Flash the taskbar button")
         .on_hover_text(
@@ -250,6 +411,72 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
             app.status = Some("The Windows notification could not be shown.".into());
         }
     });
+    let mut save: Vec<(&str, String)> = Vec::new();
+    let n = &mut app.notify;
+    let mut tick =
+        |ui: &mut egui::Ui, on: &mut bool, key: &'static str, label: &str, hint: &str| {
+            if ui.checkbox(on, label).on_hover_text(hint).changed() {
+                save.push((key, (*on as u8).to_string()));
+            }
+        };
+    if n.toast {
+        ui.indent("notify-sound", |ui| {
+            tick(
+                ui,
+                &mut n.sound,
+                "notify_sound",
+                "With a sound",
+                "Off, it shows without one",
+            );
+        });
+    }
+    ui.add_space(4.0);
+    ui.label("Notify about");
+    tick(
+        ui,
+        &mut n.downloads,
+        "notify_downloads",
+        "Downloads you added",
+        "When they have finished or failed: one notification for all of them, not one each",
+    );
+    tick(
+        ui,
+        &mut n.newer,
+        "notify_newer",
+        "Newer versions downloaded by themselves",
+        "Those from Settings → Downloads → Download newer versions by itself. Off, they come in \
+         quietly; the Downloads list and the activity log show them all the same",
+    );
+    tick(
+        ui,
+        &mut n.lookup,
+        "notify_lookup",
+        "The online lookup finishing",
+        "When its queue is finished, or it has done what it may for the day",
+    );
+    tick(
+        ui,
+        &mut n.needs_you,
+        "notify_needs_you",
+        "Bans and stops",
+        "A site stops the lookup or the downloads, a ban has ended, the lookup failed, or Koakuma's API key needs renewing",
+    );
+    ui.horizontal(|ui| {
+        let any = n.downloads || n.newer;
+        ui.add_enabled_ui(any, |ui| {
+            ui.label("Wait until no download has ended for");
+            let mins = ui
+                .add(egui::DragValue::new(&mut n.quiet_mins).range(0..=QUIET_MAX))
+                .on_hover_text("Downloads that end one after another are said together, with how many finished and failed. 0: as soon as none is left in the list");
+            if mins.changed() {
+                save.push(("notify_quiet_mins", n.quiet_mins.to_string()));
+            }
+            ui.label(if n.quiet_mins == 1 { "minute" } else { "minutes" });
+        });
+    });
+    for (key, value) in save {
+        app.save_setting(key, value);
+    }
 }
 
 /// Settings → General → Closing the window.
@@ -289,7 +516,7 @@ mod tray {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_LARGE_ICON,
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_LARGE_ICON, NIIF_NOSOUND,
         NIIF_RESPECT_QUIET_TIME, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
         NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
     };
@@ -381,7 +608,7 @@ mod tray {
             self.window.is_some()
         }
 
-        pub fn show(&mut self, title: &str, body: &str, _critical: bool) -> bool {
+        pub fn show(&mut self, title: &str, body: &str, sound: bool) -> bool {
             if !self.ensure() {
                 return false;
             }
@@ -395,6 +622,9 @@ mod tray {
             // Always the panda: Windows' own warning icon came without PandEH's name or
             // icon. A ban or a stop says so in its title, and the taskbar flashes urgently for it.
             d.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_RESPECT_QUIET_TIME;
+            if !sound {
+                d.dwInfoFlags |= NIIF_NOSOUND;
+            }
             // SAFETY: the program's icon resource, loaded at the large size NIIF_LARGE_ICON asks for.
             d.hBalloonIcon = unsafe { icon() };
             // SAFETY: a structure filled in here, for the icon made in `run`.
@@ -617,14 +847,14 @@ mod tray {
             false
         }
 
-        pub fn show(&mut self, _title: &str, _body: &str, _critical: bool) -> bool {
+        pub fn show(&mut self, _title: &str, _body: &str, _sound: bool) -> bool {
             false
         }
     }
 }
 
 #[cfg(all(test, windows))]
-mod tests {
+mod tray_tests {
     /// Shows a real notification (so ignored by default): `cargo test -p pandeh -- --ignored notification`.
     #[test]
     #[ignore]
@@ -638,5 +868,68 @@ mod tests {
         // Long enough to right-click the icon and see its menu.
         std::thread::sleep(std::time::Duration::from_secs(8));
         let _ = super::tray::take_command();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ended(ok: bool, by_itself: bool) -> Ended {
+        Ended {
+            text: "Downloaded Lantern Street".into(),
+            ok,
+            by_itself,
+        }
+    }
+
+    #[test]
+    fn downloads_that_end_one_after_another_are_said_once() {
+        let (start, quiet) = (Instant::now(), Duration::from_secs(120));
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut ends = Ends::default();
+        assert_eq!(ends.left(at(0), quiet), None);
+        // One a minute, with nothing left in the list after each.
+        for i in 0..10 {
+            ends.add(&ended(i != 4, false), at(i * 60));
+            assert!(!ends.left(at(i * 60 + 59), quiet).unwrap().is_zero());
+        }
+        assert_eq!(ends.left(at(9 * 60 + 120), quiet), Some(Duration::ZERO));
+        // Something still runs: looked at again later, or once that one ends.
+        ends.look = Some(at(700));
+        assert_eq!(ends.left(at(690), quiet), Some(Duration::from_secs(10)));
+        ends.add(&ended(true, false), at(695));
+        assert_eq!(ends.left(at(700), quiet), Some(Duration::from_secs(115)));
+
+        let ping = ends.take();
+        assert_eq!(
+            ping.body,
+            "10 downloads finished, 1 failed (see Downloads)."
+        );
+        // Windows keeps its notifications in a list: no gallery names there.
+        assert!(!ping.body.contains("Lantern") && ping.text.contains("Lantern"));
+        assert_eq!(ends.left(at(9999), quiet), None);
+
+        ends.add(&ended(true, false), at(0));
+        assert_eq!(ends.left(at(0), Duration::ZERO), Some(Duration::ZERO));
+        assert_eq!(ends.take().body, "1 download finished.");
+        ends.add(&ended(false, false), at(0));
+        assert_eq!(ends.take().title, "Downloads failed");
+    }
+
+    #[test]
+    fn newer_versions_by_themselves_are_quiet_until_asked_for() {
+        let mut n = Notify::new(egui::Context::default());
+        assert!(n.wants(&ended(true, false)) && !n.wants(&ended(true, true)));
+        (n.downloads, n.newer) = (false, true);
+        assert!(!n.wants(&ended(true, false)) && n.wants(&ended(true, true)));
+    }
+
+    #[test]
+    fn a_ban_that_stops_several_downloads_is_said_once() {
+        let (start, mut ends) = (Instant::now(), Ends::default());
+        assert!(ends.stop_is_news(start));
+        assert!(!ends.stop_is_news(start + Duration::from_secs(5)));
+        assert!(ends.stop_is_news(start + STOP_AGAIN));
     }
 }

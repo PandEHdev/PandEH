@@ -401,6 +401,15 @@ pub fn add_categories(conn: &Connection, tagset: i64) -> Result<usize> {
     Ok(added)
 }
 
+/// An entry just as `add_categories` makes it.
+pub fn is_usual_category(s: &Style) -> bool {
+    s.namespace == "category"
+        && parse_color(&s.color) == Some(category_color(&s.name))
+        && s.weight == CATEGORY_WEIGHT
+        && !s.hidden
+        && !s.watched
+}
+
 /// The id of the `category:uncategorized` tag, once a tagset has given it a style.
 pub fn uncategorized_id(conn: &Connection) -> Option<i64> {
     conn.query_row(

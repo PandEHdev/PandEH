@@ -57,8 +57,18 @@ fn copies_of_one_chain_are_marked_by_what_is_newest() {
     // The newest copy deleted from disk: the complete one is the newest here again.
     conn.execute("UPDATE galleries SET missing=1 WHERE id=?1", [newest])
         .unwrap();
-    chain::recompute_all(&conn).unwrap();
+    // The complete one's two marks are wrong, and only those are written.
+    assert_eq!(chain::recompute_all(&conn).unwrap(), 2);
     assert_eq!(marks(&conn, full), (true, false));
+    // All right now: nothing is written at all.
+    let before = conn.total_changes();
+    assert_eq!(chain::recompute_all(&conn).unwrap(), 0);
+    assert_eq!(conn.total_changes(), before);
+    // Marks that shouldn't be there go, and those missing come.
+    internal::set(&conn, ch3, internal::NEWER_VERSION, true).unwrap();
+    internal::set(&conn, ch3, internal::NEWER_COPY, false).unwrap();
+    assert_eq!(chain::recompute_all(&conn).unwrap(), 2);
+    assert_eq!(marks(&conn, ch3), (false, true));
     // Two copies as the site has them: versions of one gallery, which the newer.
     assert_eq!(
         chain::pair(&conn, ch3, full).unwrap(),
@@ -241,7 +251,7 @@ fn a_gallery_with_updates_off_is_left_as_it_is() {
     // The update check finds a newer one still, and the lookup matches it again: no marker,
     // though the details still know the newest.
     chain::record(&conn, b, 30, 20, 95, &url(95), 2).unwrap();
-    chain::recompute_all(&conn).unwrap();
+    assert_eq!(chain::recompute_all(&conn).unwrap(), 0);
     internal::matched(&conn, b, 500).unwrap();
     assert!(!marked(b));
     assert_eq!(waiting(), [a]);

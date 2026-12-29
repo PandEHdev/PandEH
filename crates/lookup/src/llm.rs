@@ -23,6 +23,26 @@ pub const THINK_SETTING: &str = "llm_think";
 pub const KEY_SITE: &str = "llm";
 pub const DEFAULT_URL: &str = "http://127.0.0.1:11434/v1";
 
+/// "1" / "0": AI check turned on or off by the user (Settings → Tools).
+pub const ENABLED_SETTING: &str = "ai_check";
+
+/// Whether AI check is there at all: as the user set it; until then only where it was set
+/// up or used before there was a switch for it (a model chosen, or suggestions made).
+pub fn enabled(conn: &Connection) -> bool {
+    let get = |k: &str| pandeh_core::db::get_setting(conn, k);
+    match get(ENABLED_SETTING) {
+        Some(on) => on == "1",
+        None => {
+            get(MODEL_SETTING).is_some_and(|m| !m.trim().is_empty())
+                || conn
+                    .query_row("SELECT EXISTS(SELECT 1 FROM ai_suggestions)", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap_or(false)
+        }
+    }
+}
+
 /// Where to ask, and which model.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Endpoint {

@@ -110,13 +110,15 @@ pub fn top_bar(app: &mut App, ui: &mut egui::Ui) {
             {
                 app.toggle_view(TopView::Dupes);
             }
-            // Suggestions waiting for you in all three steps.
-            app.ai_lookup_wanted(&ctx);
-            let (waiting, each) = app.ai_waiting();
-            let label = if waiting > 0 { format!("AI check ({waiting})") } else { "AI check".to_string() };
-            let hint = if waiting > 0 { format!("A language model's suggestions for what waits for your decision ({each}), and the model server's settings") } else { "A language model's suggestions for what waits for your decision, and the model server's settings".to_string() };
-            if ui.selectable_label(app.ai.open, label).on_hover_text(hint).clicked() {
-                app.toggle_view(TopView::Ai);
+            // Only when turned on (Settings → Tools): suggestions waiting for you in all three steps.
+            if app.ai.enabled {
+                app.ai_lookup_wanted(&ctx);
+                let (waiting, each) = app.ai_waiting();
+                let label = if waiting > 0 { format!("AI check ({waiting})") } else { "AI check".to_string() };
+                let hint = if waiting > 0 { format!("A language model's suggestions for what waits for your decision ({each}), and the model server's settings") } else { "A language model's suggestions for what waits for your decision, and the model server's settings".to_string() };
+                if ui.selectable_label(app.ai.open, label).on_hover_text(hint).clicked() {
+                    app.toggle_view(TopView::Ai);
+                }
             }
             if ui.add_enabled(app.scan.is_none() && !app.roots.is_empty(), egui::Button::new("Rescan")).on_hover_text(keys(app, "Look for new and changed galleries now".into(), crate::keys::Action::Rescan)).clicked() {
                 app.start_scan(&ctx, false);
@@ -1106,6 +1108,68 @@ pub fn side_or_bottom(ctx: &egui::Context, id: &'static str, width: f32) -> egui
             .default_size(width)
             .size_range(200.0..=r.width() * 0.7)
     }
+}
+
+/// A view's own settings (Downloads, AI check): down the left as the library's sidebar is,
+/// scrolling when they are longer than the window, shown and hidden by `settings_toggle`.
+pub fn settings_side(
+    ui: &mut egui::Ui,
+    id: &'static str,
+    title: &str,
+    width: f32,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    let most = (ui.ctx().content_rect().width() * 0.5).max(240.0);
+    egui::Panel::left(id)
+        .resizable(true)
+        .default_size(width)
+        .size_range(220.0..=most)
+        .show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.strong(title);
+            ui.add_space(2.0);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    // Clear of the scroll bar.
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            right: 10,
+                            bottom: 6,
+                            ..Default::default()
+                        })
+                        .show(ui, body);
+                });
+        });
+}
+
+/// The button in a view's toolbar for its settings on the left. Whether it was clicked.
+pub fn settings_toggle(app: &App, ui: &mut egui::Ui, title: &str, shown: bool) -> bool {
+    ui.selectable_label(shown, title)
+        .on_hover_text(app.bindings.with_key(
+            "Shows or hides these settings, on the left",
+            crate::keys::Action::ToggleSidebar,
+        ))
+        .clicked()
+}
+
+/// A part of some settings that folds away, open to start with.
+pub fn settings_part<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    tip: &str,
+    body: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
+    ui.add_space(4.0);
+    ui.separator();
+    let part = egui::CollapsingHeader::new(egui::RichText::new(title).strong())
+        .id_salt(("settings-part", title))
+        .default_open(true)
+        .show_unindented(ui, body);
+    if !tip.is_empty() {
+        part.header_response.on_hover_text(tip);
+    }
+    part.body_returned
 }
 
 pub fn details_side(ctx: &egui::Context) -> egui::Panel {

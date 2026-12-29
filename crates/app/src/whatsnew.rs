@@ -250,6 +250,13 @@ mod tests {
     }
 
     #[test]
+    fn the_changelog_starts_with_this_version() {
+        // A later one would never open after an update, nor be marked new.
+        assert_eq!(entries()[0].version, current());
+        assert!(entries().windows(2).all(|e| e[0].version > e[1].version));
+    }
+
+    #[test]
     fn only_the_versions_since_the_last_run_are_shown() {
         let e = parse(SAMPLE);
         assert_eq!(since(&e, (0, 11, 36), (0, 12, 1)), vec![0, 1]);

@@ -176,7 +176,7 @@ fn downloads_resume_refuse_pages_and_keep_to_the_limit() {
             ..Settings::default()
         },
         true,
-        move |m| m2.lock().unwrap().push(m),
+        move |m| m2.lock().unwrap().push(m.text),
     )
     .unwrap();
     let first = download::add(
@@ -720,7 +720,7 @@ fn a_gallery_downloads_image_by_image_and_stops_at_70_percent_of_the_image_limit
             ..Settings::default()
         },
         true,
-        move |m| m2.lock().unwrap().push(m),
+        move |m| m2.lock().unwrap().push(m.text),
     )
     .unwrap();
     // Only E-Hentai and ExHentai galleries.
@@ -1480,6 +1480,119 @@ fn a_koakuma_gallery_downloads_from_the_list_its_download_page_gives() {
 }
 
 #[test]
+fn a_newer_koakuma_version_takes_the_pages_the_copy_here_has() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("index.db");
+    let conn = db::open(&path).unwrap();
+    let dir = tmp.path().join("downloads");
+    // The copy here: three pages under names of its own, one of them edited since.
+    let lib = tmp.path().join("lib");
+    let old = lib.join("[Hoshizora] Paper Lanterns");
+    std::fs::create_dir_all(&old).unwrap();
+    for (name, n) in [("a.webp", 1u8), ("b.webp", 2), ("edited.webp", 90)] {
+        std::fs::write(old.join(name), picture(n)).unwrap();
+    }
+    let root = db::add_root(&conn, "lib", &lib.to_string_lossy(), db::RootRole::Library).unwrap();
+    conn.execute(
+        "INSERT INTO galleries(root_id, path, kind, folder_name, display_title, fingerprint, page_count, mtime, added_at, size_bytes)
+         VALUES (?1, '[Hoshizora] Paper Lanterns', 0, 'Paper Lanterns', 'Paper Lanterns', 'fp', 3, 0, 0, 6000)",
+        [root],
+    )
+    .unwrap();
+    let here = conn.last_insert_rowid();
+    for (i, name) in ["a.webp", "b.webp", "edited.webp"].iter().enumerate() {
+        conn.execute(
+            "INSERT INTO pages(gallery_id, idx, filename, size_bytes, mtime) VALUES (?1, ?2, ?3, 2004, 0)",
+            pandeh_core::rusqlite::params![here, i as i64, name],
+        )
+        .unwrap();
+    }
+    db::add_source(&conn, here, "https://koakuma.moe/g/90100", "schale").unwrap();
+
+    // The newer version: a new page first, then the old ones (the first used twice), as
+    // Koakuma names them: by the file's SHA-256.
+    let srv = server(Duration::ZERO);
+    let mut listed = Vec::new();
+    let link = |n: u8| {
+        let sha = pandeh_core::filehash::sha256(&picture(n));
+        format!("https://s2.ibarakasen.org/data/{n}/{sha}-1a2b3c.webp")
+    };
+    for (i, n) in [50u8, 1, 2, 3, 1].into_iter().enumerate() {
+        // Only the new ones are there to be fetched: asking for another fails.
+        if n == 50 || n == 3 {
+            let mut files = srv.files.lock().unwrap();
+            files.push((link(n), picture(n), 200));
+        }
+        listed.push(serde_json::json!({"n": i + 1, "url": link(n), "size": picture(n).len(), "ext": "webp"}));
+    }
+    let mgr = Manager::start(
+        path.clone(),
+        srv.clone(),
+        Settings {
+            dir: dir.clone(),
+            at_once: 1,
+            cbz: false,
+            ..Settings::default()
+        },
+        true,
+        |_| {},
+    )
+    .unwrap();
+    let run = |url: &str, parent: &str, name: &str| {
+        let data =
+            serde_json::json!({"url": url, "title": name, "parent": parent, "listed": listed});
+        let id = download::add_images(&conn, url, name, &data.to_string(), "", false).unwrap();
+        mgr.wake();
+        let row = || {
+            download::list(&conn)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == id)
+                .unwrap()
+        };
+        wait_for("the download to end", || {
+            row().state == "done" || row().state == "failed" || !row().error.is_empty()
+        });
+        row()
+    };
+    let r = run(
+        "https://koakuma.moe/g/90101",
+        "https://koakuma.moe/g/90100",
+        "[Hoshizora] Paper Lanterns + Extra",
+    );
+    assert_eq!(r.state, "done", "{}", r.error);
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(&r.dest).unwrap()).unwrap();
+    let mut got = Vec::new();
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).unwrap();
+        let mut b = Vec::new();
+        std::io::Read::read_to_end(&mut f, &mut b).unwrap();
+        got.push((f.name().unwrap().to_string(), b));
+    }
+    let want: Vec<(String, Vec<u8>)> = [50u8, 1, 2, 3, 1]
+        .into_iter()
+        .enumerate()
+        .map(|(i, n)| (format!("{:03}.webp", i + 1), picture(n)))
+        .collect();
+    assert!(got == want, "the pages in the site's order");
+    assert_eq!(std::fs::read_dir(&old).unwrap().count(), 3, "only read");
+
+    // Not said to be a version of it: every page is fetched, which here fails.
+    let r = run("https://koakuma.moe/g/90200", "", "Another gallery");
+    assert_ne!(r.state, "done");
+    // Asked for from the copy here (Download the newest version): its pages are taken.
+    pandeh_lookup::companion::want_newer(
+        &conn,
+        here,
+        "https://koakuma.moe/g/90300",
+        pandeh_core::now_ms(),
+    )
+    .unwrap();
+    let r = run("https://koakuma.moe/g/90300", "", "Paper Lanterns, final");
+    assert_eq!(r.state, "done", "{}", r.error);
+}
+
+#[test]
 fn finished_downloads_are_cleared_by_age_and_only_when_linked() {
     let dir = tempfile::tempdir().unwrap();
     let conn = db::open(&dir.path().join("library.db")).unwrap();
@@ -1533,4 +1646,60 @@ fn finished_downloads_are_cleared_by_age_and_only_when_linked() {
     // Clear finished (the button): every linked one, whatever its age.
     assert_eq!(download::clear_finished(&conn, None).unwrap(), 1);
     assert_eq!(left(&conn), ["old unlinked", "old failed"]);
+}
+
+#[test]
+fn several_are_removed_together_and_only_unfinished_files_go() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("index.db");
+    let conn = db::open(&path).unwrap();
+    let dir = tmp.path().join("downloads");
+    let srv = server(Duration::from_millis(2));
+    let (small, big) = (archive(60_000, 7), archive(3_000_000, 8));
+    srv.files.lock().unwrap().extend([
+        ("https://f.hath.network/small".into(), small, 200),
+        ("https://f.hath.network/big".into(), big, 200),
+    ]);
+    let mgr = Manager::start(
+        path.clone(),
+        srv.clone(),
+        Settings {
+            dir: dir.clone(),
+            at_once: 1,
+            cbz: false,
+            ..Settings::default()
+        },
+        true,
+        |_| {},
+    )
+    .unwrap();
+    let state = |id: i64| {
+        let rows = download::list(&conn).unwrap();
+        rows.iter().find(|r| r.id == id).map(|r| r.state.clone())
+    };
+    let small = download::add(&conn, "https://f.hath.network/small", "", "Small one").unwrap();
+    mgr.wake();
+    wait_for("the small one", || state(small).as_deref() == Some("done"));
+    let kept = download::list(&conn).unwrap()[0].dest.clone();
+
+    let big = download::add(&conn, "https://f.hath.network/big", "", "Big one").unwrap();
+    let next = download::add(&conn, "https://f.hath.network/next", "", "Next one").unwrap();
+    let stays = download::add(&conn, "https://f.hath.network/none", "", "Stays").unwrap();
+    mgr.pause(&conn, stays).unwrap();
+    mgr.wake();
+    wait_for("some progress", || {
+        mgr.live().get(&big).is_some_and(|l| l.done > 100_000)
+    });
+    let part = dir.join(format!("Big one.{big}.part"));
+    assert!(part.exists());
+
+    // One running, one waiting, one finished, one gone already.
+    let n = mgr.remover(vec![big, next, small, 9999])(&conn).unwrap();
+    assert_eq!(n, 3);
+    assert!(!part.exists());
+    assert!(std::path::Path::new(&kept).exists());
+    let left = download::list(&conn).unwrap();
+    assert_eq!(left.iter().map(|r| r.id).collect::<Vec<_>>(), [stays]);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!part.exists() && !dir.join(format!("Next one.{next}.part")).exists());
 }

@@ -533,7 +533,7 @@ pub enum Event {
     /// E-Hentai's My Tags, read for the tag highlight importer.
     MyTags(Result<Vec<pandeh_core::styles::ImportedSet>, String>),
     /// A download finished or failed (its message).
-    DownloadEnded(String),
+    DownloadEnded(pandeh_lookup::download::Ended),
     /// Tell the user, if they are away (notify.rs): the lookup finished or a site stopped it.
     Ping(notify::Ping),
     /// The browser companion asks to show a gallery (its pages as thumbnails), and whether
@@ -930,6 +930,7 @@ impl App {
         app.load_lookup();
         app.load_companion();
         app.load_downloads();
+        app.ai_load_enabled();
         app.load_newer();
         if app.bench.is_some() || app.rbench.is_some() || app.args.screenshot.is_some() {
             app.privacy.locked = false;
@@ -1456,7 +1457,7 @@ impl App {
                     self.status = Some(msg);
                 }
                 Event::LookupCover(url, img) => self.lookup_cover(ctx, url, img),
-                Event::DownloadEnded(msg) => self.download_ended(ctx, msg),
+                Event::DownloadEnded(ended) => self.download_ended(ctx, ended),
                 Event::Ping(ping) => self.ping(ctx, ping),
                 Event::OpenFromBrowser(id, focus) => self.open_from_browser(ctx, id, focus),
                 Event::Deleted(msg) => {
@@ -1683,6 +1684,7 @@ impl eframe::App for App {
         self.maybe_auto_versions(ctx);
         self.maybe_look_for_update(ctx);
         self.maybe_get_newer(ctx);
+        self.say_downloads_ended(ctx);
         self.tray_logic(ctx);
         stalled("Taking in finished work", start.elapsed());
     }

@@ -172,7 +172,7 @@ impl App {
                     self.start_scan(ctx, false);
                 }
                 self.cards.clear();
-                self.refresh_list(ctx);
+                self.styles_changed(ctx);
                 self.wizard.imported = Some(r.lines);
                 // The rest of the steps came with the file.
                 for s in [

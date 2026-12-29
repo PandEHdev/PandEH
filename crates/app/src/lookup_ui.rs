@@ -715,6 +715,7 @@ impl App {
                         let short = why.rfind("(Stopped at").map_or(why, |i| &why[i..]);
                         let _ = tx.send(Event::Ping(crate::notify::Ping {
                             text: format!("{name} stopped the online lookup: {why}"),
+                            about: crate::notify::About::NeedsYou,
                             title: "Online lookup stopped",
                             body: format!("{name}: {short}"),
                             critical: true,
@@ -772,7 +773,7 @@ impl App {
                 let _ = tx.send(Event::DataChanged);
                 if let Some((title, critical)) = ping {
                     let body = msg.strip_prefix("Online lookup: ").unwrap_or(&msg).to_string();
-                    let _ = tx.send(Event::Ping(crate::notify::Ping { text: msg, title, body, critical }));
+                    let _ = tx.send(Event::Ping(crate::notify::Ping { about: if critical { crate::notify::About::NeedsYou } else { crate::notify::About::Lookup }, text: msg, title, body, critical }));
                 }
                 ctx.request_repaint();
             })
@@ -1000,6 +1001,7 @@ impl App {
         };
         pandeh_core::log::info("lookup", text.clone());
         let _ = self.events_tx.send(Event::Ping(crate::notify::Ping {
+            about: crate::notify::About::NeedsYou,
             text: text.clone(),
             title,
             body: text,
@@ -3801,6 +3803,7 @@ impl App {
             self.ping(
                 ctx,
                 crate::notify::Ping {
+                    about: crate::notify::About::NeedsYou,
                     text: problem.clone(),
                     title: "Koakuma's API key",
                     body: problem,

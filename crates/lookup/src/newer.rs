@@ -239,6 +239,16 @@ fn mark_sized(conn: &Connection, gid: i64, how: &str, at: i64, gp: i64, bytes: i
     set_setting(conn, &format!("{TRIED}{gid}"), &v)
 }
 
+/// Whether the download from this gallery page was queued here, rather than by the user.
+pub fn by_itself(conn: &Connection, gallery_url: &str) -> bool {
+    // Koakuma's pages have a number there too, of its own.
+    let Some((_, rest)) = gallery_url.split_once("hentai.org/g/") else {
+        return false;
+    };
+    let gid = rest.split('/').next().unwrap_or("");
+    get_setting(conn, &format!("{TRIED}{gid}")).is_some_and(|v| v.starts_with("queued "))
+}
+
 fn tried(conn: &Connection) -> Result<HashMap<i64, Tried>> {
     let mut st = conn.prepare("SELECT key, value FROM settings WHERE key LIKE 'newer_auto:%'")?;
     let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;

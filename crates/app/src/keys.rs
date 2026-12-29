@@ -230,7 +230,7 @@ impl Action {
             OpenSelected => "Open the selected gallery".into(),
             FocusSearch => "Search".into(),
             ToggleDetails => "Detail panel".into(),
-            ToggleSidebar => "Sidebar (collections, saved searches)".into(),
+            ToggleSidebar => "Sidebar (collections, saved searches; a view's settings)".into(),
             OpenLookup => "Lookup view".into(),
             OpenDownloads => "Downloads view".into(),
             OpenDupeChecker => "Dupe Checker".into(),

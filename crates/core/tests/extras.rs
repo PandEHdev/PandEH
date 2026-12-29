@@ -4,7 +4,7 @@
 use pandeh_core::rusqlite::Connection;
 use pandeh_core::{
     collections, db, dupes, export, history, internal, pack, pagecache, platform, problems, query,
-    scan, stats, tags, trash, versions,
+    scan, stats, styles, tags, trash, versions,
 };
 use std::fs;
 use std::path::Path;
@@ -347,11 +347,39 @@ fn setting_up_a_new_computer_from_an_export() {
     db::set_setting(&conn, "lookup_cap:pandachaika", "50").unwrap();
     db::set_setting(&conn, "companion_key", "secret-secret-secret").unwrap();
     db::set_setting(&conn, "main_window", "1,2,3,4").unwrap();
+    db::set_setting(&conn, "newer_day_limit", "7000").unwrap();
+    db::set_setting(&conn, "newer_download", "1").unwrap();
+    db::set_setting(&conn, "newer_gp", "[[1,2]]").unwrap();
+    // Tag highlights: one tagset in use, one turned off.
+    let set = styles::create_tagset(&conn, "Default").unwrap();
+    styles::set_style(&conn, set, "artist:akane", "#745EFF", 25, false).unwrap();
+    styles::set_style(&conn, set, "english", "", 5, true).unwrap();
+    styles::set_style(&conn, set, "category:manga", "#010203", 100, false).unwrap();
+    let all = styles::styles(&conn, set).unwrap();
+    let id = |label: &str| all.iter().find(|s| s.label() == label).unwrap().tag_id;
+    styles::delete_style(&conn, set, id("category:cosplay")).unwrap();
+    let akane = id("artist:akane");
+    styles::set_watched(&conn, set, akane, true).unwrap();
+    let off = styles::create_tagset(&conn, "Later").unwrap();
+    styles::update_tagset(&conn, off, "Later", false, "#112233").unwrap();
+    let highlights = |c: &Connection| -> Vec<_> {
+        let sets = styles::tagsets(c).unwrap().into_iter();
+        sets.map(|s| {
+            let tags = styles::styles(c, s.id).unwrap().into_iter();
+            let tags: Vec<_> = tags
+                .map(|t| (t.label(), t.color, t.weight, t.hidden, t.watched))
+                .collect();
+            (s.name, s.enabled, s.color, tags)
+        })
+        .collect()
+    };
     let file = tmp.path().join("export.json");
     export::export_library_to(&conn, &file).unwrap();
-    // A selection carries neither.
+    // A selection carries none of these.
     let part = export::export_library_for(&conn, Some(&[one])).unwrap();
-    assert!(part.get("settings").is_none() && part.get("folders").is_none());
+    for k in ["settings", "folders", "tag_highlights"] {
+        assert!(part.get(k).is_none(), "{k}");
+    }
 
     // The new computer: nothing set up, nothing scanned. The library is where it was.
     let mut conn2 = db::open(&tmp.path().join("second.db")).unwrap();
@@ -372,6 +400,19 @@ fn setting_up_a_new_computer_from_an_export() {
     );
     assert_eq!(db::get_setting(&conn2, "companion_key"), None);
     assert_eq!(db::get_setting(&conn2, "main_window"), None);
+    // The limits, but not whether it is on, nor what was spent.
+    assert_eq!(
+        db::get_setting(&conn2, "newer_day_limit").as_deref(),
+        Some("7000")
+    );
+    assert_eq!(db::get_setting(&conn2, "newer_download"), None);
+    assert_eq!(db::get_setting(&conn2, "newer_gp"), None);
+    assert_eq!(highlights(&conn2), highlights(&conn));
+    let tags = &highlights(&conn2)[0].3;
+    assert!(tags.contains(&("artist:akane".into(), "#745EFF".into(), 25, false, true)));
+    assert!(tags.contains(&("english".into(), "".into(), 5, true, false)));
+    assert!(tags.contains(&("category:manga".into(), "#010203".into(), 100, false, false)));
+    assert!(!tags.iter().any(|t| t.0 == "category:cosplay"));
     assert_eq!(export::waiting_count(&conn2), 2);
 
     // Only one of them found by the first scan (the other was moved away meanwhile).
@@ -403,10 +444,15 @@ fn setting_up_a_new_computer_from_an_export() {
     assert_eq!(query::list_ids(&conn2, &spec).unwrap().len(), 2);
     assert_eq!(export::apply_waiting(&mut conn2).unwrap(), 0);
 
-    // Importing it again adds no folder twice.
+    // Importing it again adds no folder twice, and leaves the highlights changed here alone.
+    let set2 = styles::create_tagset(&conn2, "Default").unwrap();
+    styles::set_style(&conn2, set2, "artist:akane", "#000000", 1, false).unwrap();
+    styles::update_tagset(&conn2, set2, "Default", false, "").unwrap();
+    let changed = highlights(&conn2);
     let again = export::import_setup_from(&mut conn2, &file).unwrap();
     assert_eq!((again.folders_added, again.galleries.matched), (0, 2));
     assert_eq!(db::list_roots(&conn2).unwrap().len(), 1);
+    assert_eq!(highlights(&conn2), changed);
 }
 
 #[test]

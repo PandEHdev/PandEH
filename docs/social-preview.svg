@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640">
+  <!-- The picture shown with links to the GitHub page (Settings, Social preview).
+       social-preview.png is rendered from it; the panda is crates/app/assets/icon.svg. -->
+  <rect width="1280" height="640" fill="#34353b"/>
+  <rect x="44" y="40" width="1192" height="560" fill="#4f535b" stroke="#000000" stroke-width="3"/>
+  <rect x="108" y="120" width="400" height="400" fill="none" stroke="#000000" stroke-width="4"/>
+  <svg x="135" y="141" width="346" height="346" viewBox="0 0 36 36">
+  <defs>
+    <clipPath id="face"><circle cx="18" cy="19.5" r="16"/></clipPath>
+  </defs>
+
+  <circle cx="7" cy="7.5" r="5.5" fill="#292F33"/>
+  <circle cx="29" cy="7.5" r="5.5" fill="#292F33"/>
+
+  <circle cx="18" cy="19.5" r="16.5" fill="#CCD6DD"/>
+  <circle cx="18" cy="19.5" r="16" fill="#FFFFFF"/>
+
+  <ellipse cx="11.2" cy="17.2" rx="4.9" ry="6.3" transform="rotate(38 11.2 17.2)" fill="#292F33"/>
+  <ellipse cx="24.8" cy="17.2" rx="4.9" ry="6.3" transform="rotate(-38 24.8 17.2)" fill="#292F33"/>
+
+  <g clip-path="url(#face)" fill="#5DADEC">
+    <path d="M8.6 17.6 C9 22 8.4 27 6.2 36 L14.8 36 C13.6 28 13.6 22 14.2 17.6 Z"/>
+    <path d="M27.4 17.6 C27 22 27.6 27 29.8 36 L21.2 36 C22.4 28 22.4 22 21.8 17.6 Z"/>
+  </g>
+
+  <path d="M8.4 18.2 Q11.4 14.4 14.4 18.2" fill="none" stroke="#FFFFFF" stroke-width="1.7" stroke-linecap="round"/>
+  <path d="M27.6 18.2 Q24.6 14.4 21.6 18.2" fill="none" stroke="#FFFFFF" stroke-width="1.7" stroke-linecap="round"/>
+
+  <path d="M16 21.4 Q18 20.6 20 21.4 Q19.3 23.4 18 23.6 Q16.7 23.4 16 21.4 Z" fill="#292F33"/>
+
+  <path d="M12.8 30.6 C13.2 25.4 22.8 25.4 23.2 30.6 C23.3 32.2 12.7 32.2 12.8 30.6 Z" fill="#292F33"/>
+  <path d="M15 31.4 C15.8 29.4 20.2 29.4 21 31.4 C19 31.9 17 31.9 15 31.4 Z" fill="#E75A70"/>
+  </svg>
+  <g font-family="Arial, Helvetica, sans-serif" font-weight="700" fill="#FFFFFF">
+    <text x="554" y="335" font-size="150">PandEH</text>
+    <text x="560" y="412" font-size="46">The EH makes it sound cool</text>
+  </g>
+</svg>

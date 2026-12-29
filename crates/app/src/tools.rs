@@ -2124,6 +2124,9 @@ fn tools_settings(app: &mut App, ui: &mut egui::Ui) {
     ui.separator();
     section(app, ui, "Backup", "tools");
     backup_setting(app, ui);
+    ui.separator();
+    section(app, ui, "AI check", "ai");
+    crate::ai_ui::enabled_setting(app, ui);
 }
 
 /// Text cut to `width`, from the left, in a row (the rest of the row follows it at the
@@ -3205,8 +3208,13 @@ fn backup_tab(app: &mut App, ui: &mut egui::Ui) {
         }
         if ui.add_enabled(!app.tools.busy, egui::Button::new("Import library")).clicked() {
             if let Some(path) = crate::dialogs::pick_file("JSON", &["json"]) {
+                let tx = app.events_tx.clone();
                 app.tool_job(&ctx, "Importing a library export", move |conn| match export::import_library_from(conn, &path) {
-                    Ok(r) => format!("Imported metadata for {} galleries; {} entries had no matching gallery here.", r.matched, r.unmatched),
+                    Ok(r) => {
+                        // Tag highlights may have come with it.
+                        let _ = tx.send(Event::JobDone(Box::new(|app, ctx| app.styles_changed(ctx))));
+                        format!("Imported metadata for {} galleries; {} entries had no matching gallery here.", r.matched, r.unmatched)
+                    }
                     Err(e) => format!("Import failed: {e:#}"),
                 });
             }
@@ -4016,7 +4024,7 @@ struct DeleteRow {
 }
 
 /// The two buttons every window that deletes files ends with: Some(true) to delete.
-fn delete_buttons(ui: &mut egui::Ui) -> Option<bool> {
+pub(crate) fn delete_buttons(ui: &mut egui::Ui) -> Option<bool> {
     let mut choice = None;
     ui.add_space(8.0);
     ui.horizontal(|ui| {

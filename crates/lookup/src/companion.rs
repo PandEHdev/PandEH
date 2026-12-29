@@ -1347,11 +1347,14 @@ fn handle(
         // The page opened by Download the newest version lists newer ones still (uploaded since
         // PandEH last looked): the newest of those is the one wanted.
         ("POST", "/api/newest") => {
-            let ids = |k: &str| pandeh_core::chain::gallery_ids(body[k].as_str().unwrap_or(""));
-            let (Some((from, _)), Some((to, _))) = (ids("url"), ids("newest")) else {
+            let to = body["newest"].as_str().unwrap_or("");
+            let from = body["url"].as_str().unwrap_or("");
+            let (Some(from), true) = (Numbered::of(from), Numbered::of(to).is_some()) else {
                 return json("400 Bad Request", json!({"error": "not a gallery link"}));
             };
-            let asked = wanted_for(conn, from)?.filter(|_| to > from);
+            let newer =
+                Numbered::of(to).is_some_and(|n| n.after(body["url"].as_str().unwrap_or("")));
+            let asked = wanted_for(conn, from)?.filter(|_| newer);
             let Some(w) = asked.and_then(|_| Wanted::read(conn, from)) else {
                 return json(
                     "409 Conflict",
@@ -1364,10 +1367,7 @@ fn handle(
                 body["newest"].as_str().unwrap_or(""),
                 pandeh_core::now_ms(),
             )?;
-            conn.execute(
-                "DELETE FROM settings WHERE key=?1",
-                [format!("{WANTED}{from}")],
-            )?;
+            conn.execute("DELETE FROM settings WHERE key=?1", [from.key()])?;
             json("200 OK", json!({"status": "noted"}))
         }
         // Export to PandEH on My Tags: its pages, one for each tagset, as the site sent them.
@@ -2310,23 +2310,65 @@ pub fn known(conn: &Connection, url: &str, parent: &str) -> Result<Option<Known>
         }
     }
     // Asked for from an older copy here, several versions back.
-    Ok(match pandeh_core::chain::gallery_ids(url) {
-        Some((n, _)) => wanted_for(conn, n)?
+    Ok(match Numbered::of(url) {
+        Some(n) => wanted_for(conn, n)?
             .map(|(gallery_id, folder)| Known::OlderVersion { gallery_id, folder }),
         None => None,
     })
 }
 
-/// Settings "newer_for:<site number>": "<gallery id> <when, ms> <1 until its page opened>",
+/// A gallery on a site that says its versions, by its number there. Koakuma has numbers of
+/// its own, which mean nothing on E-Hentai: the two are never compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Numbered {
+    koakuma: bool,
+    number: i64,
+}
+
+impl Numbered {
+    fn of(url: &str) -> Option<Numbered> {
+        if let Some((number, _)) = pandeh_core::chain::gallery_ids(url) {
+            return Some(Numbered {
+                koakuma: false,
+                number,
+            });
+        }
+        let (p, c) = recognise(url)?;
+        (p.site() == crate::schale::SITE && !crate::schale::old_numbering(url)).then_some(())?;
+        Some(Numbered {
+            koakuma: true,
+            number: c.id.parse().ok()?,
+        })
+    }
+
+    /// The setting it is noted under when asked for (WANTED).
+    fn key(self) -> String {
+        let site = if self.koakuma { "koakuma:" } else { "" };
+        format!("{WANTED}{site}{}", self.number)
+    }
+
+    /// Whether the gallery `url` links to was uploaded to the same site before this one.
+    fn after(self, url: &str) -> bool {
+        Numbered::of(url).is_some_and(|o| o.koakuma == self.koakuma && o.number < self.number)
+    }
+
+    /// Whether this, asked for as a newer version, can be one of the gallery `url` links to. On
+    /// Koakuma any other gallery: galleries merged there needn't be numbered by age.
+    fn replaces(self, url: &str) -> bool {
+        self.after(url) || self.koakuma && Numbered::of(url).is_some_and(|o| o.koakuma && o != self)
+    }
+}
+
+/// Settings "newer_for:<site number>" ("newer_for:koakuma:<number>"): "<gallery id> <when, ms> <1 until its page opened>",
 /// for each newest version asked for from the copy here it replaces, and after that the ids
 /// of the other copies it is to replace too.
 const WANTED: &str = "newer_for:";
 /// The page opens right after the click: later, opening it is just browsing.
 const WANTED_OPENS_MS: i64 = 5 * 60_000;
 
-/// "Download the newest version" on a copy here: `url` (E-Hentai or ExHentai) is to replace
-/// `gallery_id`. Its page, opened in the browser now, goes on to its archive choices, and
-/// once downloaded it takes over from that copy, however many versions lie between.
+/// "Download the newest version" on a copy here: `url` (E-Hentai, ExHentai or Koakuma) is to
+/// replace `gallery_id`. Its page, opened in the browser now, goes on to its archive choices
+/// (Koakuma's: sends PandEH its pictures' list), and once downloaded it takes over from that copy, however many versions lie between.
 pub fn want_newer(conn: &Connection, gallery_id: i64, url: &str, now_ms: i64) -> Result<()> {
     wanted(conn, &[gallery_id], url, now_ms, true)
 }
@@ -2343,8 +2385,8 @@ pub(crate) fn replaces(conn: &Connection, gallery_id: i64, url: &str, now_ms: i6
 }
 
 fn wanted(conn: &Connection, copies: &[i64], url: &str, now_ms: i64, opens: bool) -> Result<()> {
-    let Some((n, _)) = pandeh_core::chain::gallery_ids(url) else {
-        anyhow::bail!("not an E-Hentai or ExHentai gallery link")
+    let Some(n) = Numbered::of(url) else {
+        anyhow::bail!("not an E-Hentai, ExHentai or Koakuma gallery link")
     };
     // Those never downloaded are forgotten as sent pages are.
     let old: Vec<String> = {
@@ -2405,14 +2447,11 @@ impl Wanted {
         })
     }
 
-    fn read(conn: &Connection, number: i64) -> Option<Wanted> {
-        Wanted::parse(&pandeh_core::db::get_setting(
-            conn,
-            &format!("{WANTED}{number}"),
-        )?)
+    fn read(conn: &Connection, of: Numbered) -> Option<Wanted> {
+        Wanted::parse(&pandeh_core::db::get_setting(conn, &of.key())?)
     }
 
-    fn save(&self, conn: &Connection, number: i64) -> Result<()> {
+    fn save(&self, conn: &Connection, of: Numbered) -> Result<()> {
         let Some((first, more)) = self.copies.split_first() else {
             anyhow::bail!("no copy to replace")
         };
@@ -2420,22 +2459,21 @@ impl Wanted {
         for id in more {
             v += &format!(" {id}");
         }
-        pandeh_core::db::set_setting(conn, &format!("{WANTED}{number}"), &v)
+        pandeh_core::db::set_setting(conn, &of.key(), &v)
     }
 }
 
-/// The copy here that site gallery `number` was asked for to replace: (id, folder name). Only
+/// The copy here that site gallery `of` was asked for to replace: (id, folder name). Only
 /// while it is still here and linked to an older version (a lower number); of several, the
 /// first that is.
-fn wanted_for(conn: &Connection, number: i64) -> Result<Option<(i64, String)>> {
-    let Some(w) = Wanted::read(conn, number) else {
+fn wanted_for(conn: &Connection, of: Numbered) -> Result<Option<(i64, String)>> {
+    let Some(w) = Wanted::read(conn, of) else {
         return Ok(None);
     };
     for id in w.copies {
         let older = pandeh_core::db::sources(conn, id)?
             .iter()
-            .filter_map(|(u, _)| pandeh_core::chain::gallery_ids(u))
-            .any(|(n, _)| n < number);
+            .any(|(u, _)| of.replaces(u));
         if !older {
             continue;
         }
@@ -2457,7 +2495,7 @@ fn wanted_for(conn: &Connection, number: i64) -> Result<Option<(i64, String)>> {
 /// Whether the gallery page just opened is one asked for a moment ago, to go on to its
 /// archive choices: once only, and never for a page opened any other way.
 fn opens_wanted(conn: &Connection, url: &str, now_ms: i64) -> Result<bool> {
-    let Some((n, _)) = pandeh_core::chain::gallery_ids(url) else {
+    let Some(n) = Numbered::of(url) else {
         return Ok(false);
     };
     let Some(mut w) = Wanted::read(conn, n).filter(|w| w.opens) else {
@@ -2522,6 +2560,23 @@ pub fn record_versions(conn: &Connection, url: &str, parent: &str, newer: &[&str
 /// `internal:newer copy` when one of them is in the library too, else `internal:newer version`, and
 /// says which.
 pub fn newer_versions(conn: &Connection, gallery_id: i64, newer: &[&str]) -> Result<String> {
+    // Which is the newest, for Download the newest version.
+    let last = newer
+        .iter()
+        .filter_map(|u| {
+            Some((
+                Numbered::of(u).filter(|n| n.koakuma)?.number,
+                recognise(u)?.1.url,
+            ))
+        })
+        .max();
+    let own = pandeh_core::db::sources(conn, gallery_id)?
+        .into_iter()
+        .map(|(u, _)| u)
+        .find(|u| Numbered::of(u).is_some_and(|n| n.koakuma));
+    if let (Some((_, newest)), Some(own)) = (last, own) {
+        pandeh_core::chain::set_newest(conn, gallery_id, &own, Some(&newest))?;
+    }
     let mut here = None;
     for url in newer {
         if let Some((id, folder)) = kept_here(conn, url)?.filter(|(id, _)| *id != gallery_id) {
@@ -2582,10 +2637,9 @@ pub fn mark_replaced(
     }
     // Asked for from a copy here (Download the newest version): that one, and the other
     // versions of it here that are older than this.
-    let numbers: Vec<i64> = pandeh_core::db::sources(conn, gallery_id)?
+    let numbers: Vec<Numbered> = pandeh_core::db::sources(conn, gallery_id)?
         .iter()
-        .filter_map(|(u, _)| pandeh_core::chain::gallery_ids(u))
-        .map(|(n, _)| n)
+        .filter_map(|(u, _)| Numbered::of(u))
         .collect();
     let mut picked: Vec<i64> = Vec::new();
     for n in &numbers {
@@ -2604,11 +2658,15 @@ pub fn mark_replaced(
               JOIN gallery_chain old ON old.gallery_id=?1
               WHERE c.first_gid=old.first_gid AND c.gid<?2 AND c.gallery_id<>?3 AND g.missing=0",
         )?;
-        let others: Vec<(i64, String)> = st
-            .query_map(params![asked.0, n, gallery_id], |r| {
+        // The chain is E-Hentai's: its numbers say nothing of a Koakuma gallery.
+        let others: Vec<(i64, String)> = if n.koakuma {
+            Vec::new()
+        } else {
+            st.query_map(params![asked.0, n.number, gallery_id], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?
-            .collect::<pandeh_core::rusqlite::Result<_>>()?;
+            .collect::<pandeh_core::rusqlite::Result<_>>()?
+        };
         for row in std::iter::once(asked).chain(others) {
             if !old.iter().any(|o| o.0 == row.0) {
                 old.push(row);
@@ -2686,10 +2744,7 @@ pub fn mark_replaced(
         marked.push(folder);
     }
     for n in numbers {
-        conn.execute(
-            "DELETE FROM settings WHERE key=?1",
-            [format!("{WANTED}{n}")],
-        )?;
+        conn.execute("DELETE FROM settings WHERE key=?1", [n.key()])?;
     }
     Ok(marked)
 }

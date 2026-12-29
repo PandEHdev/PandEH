@@ -2691,10 +2691,13 @@ pub(crate) fn apply(
                     pandeh_core::internal::NEWER_COPY,
                     false,
                 )?;
+                pandeh_core::chain::set_newest(conn, gallery_id, url, None)?;
             } else {
                 companion::newer_versions(conn, gallery_id, &newer)?;
             }
         }
+    } else if site == schale::SITE {
+        pandeh_core::chain::newest_unsaid(conn, gallery_id, url)?;
     }
     Ok(())
 }

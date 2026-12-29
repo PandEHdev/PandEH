@@ -207,6 +207,10 @@ pub struct AiUi {
     /// The Statistics page is shown instead of the suggestions; its period (index into
     /// PERIODS) and figures, read now and then.
     pub stats_open: bool,
+    /// AI check is there at all (Settings → Tools): see `llm::enabled`.
+    pub enabled: bool,
+    /// Its settings are shown, on the left: to start with, until a model is chosen.
+    pub show_settings: bool,
     stats_period: usize,
     stats: Option<(usize, Instant, llm::ReviewStats)>,
     /// Its review as the lookup has it (candidates, covers), read when picked.
@@ -229,6 +233,27 @@ pub struct AiUi {
 }
 
 impl App {
+    /// Whether AI check is there: read when PandEH starts.
+    pub(crate) fn ai_load_enabled(&mut self) {
+        self.ai.enabled = self.args.ai || llm::enabled(&self.conn);
+    }
+
+    /// Turn AI check on or off. Off leaves nothing of it running or on screen; its
+    /// suggestions, instructions and server stay as they are for when it is on again.
+    pub(crate) fn set_ai_enabled(&mut self, on: bool) {
+        self.ai.enabled = on;
+        self.save_setting(llm::ENABLED_SETTING, (on as u8).to_string());
+        self.ai.want_lookup.store(false, Ordering::Relaxed);
+        if on {
+            self.ai_changed();
+        } else {
+            self.ai.stop.store(true, Ordering::SeqCst);
+            self.ai.queued.clear();
+            self.ai.open = false;
+            self.doubles.back_to_ai = false;
+        }
+    }
+
     fn ai_load(&mut self) {
         if self.ai.loaded {
             return;
@@ -243,6 +268,10 @@ impl App {
         self.ai.threshold = 0.9;
         self.ai.editions_apart = llm::editions_apart(&self.conn);
         self.ai.searches = llm::searches_on(&self.conn);
+        self.ai.show_settings = match pandeh_core::db::get_setting(&self.conn, "ai_sidebar") {
+            Some(on) => on == "1",
+            None => self.ai.model.trim().is_empty(),
+        };
         self.ai.loaded = true;
     }
 
@@ -927,7 +956,22 @@ fn instructions_settings(app: &mut App, ui: &mut egui::Ui, step: Step) {
     }
 }
 
-/// The model server's settings (the view's side panel, folded away once a model is chosen).
+/// The settings beside the suggestions, and the button that shows them.
+const SETTINGS: &str = "AI check settings";
+
+/// AI check on or off, on Settings → Tools.
+pub(crate) fn enabled_setting(app: &mut App, ui: &mut egui::Ui) {
+    let mut on = app.ai.enabled;
+    if ui
+        .checkbox(&mut on, "Enable AI check (Experimental)")
+        .on_hover_text("Adds AI check to the top bar: a language model, on your own computer or a server you choose, suggests what to do with galleries waiting for review, galleries not found and duplicates. Nothing changes until you accept a suggestion. Turning it off stops it; its suggestions and settings are kept")
+        .changed()
+    {
+        app.set_ai_enabled(on);
+    }
+}
+
+/// The model server's settings.
 fn server_settings(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     ui.weak("Any server with the OpenAI chat API: Ollama (the address below), llama.cpp's server, LM Studio, vLLM, or a hosted one with an API key. A model that reads pictures (Qwen2.5-VL, Qwen3-VL, Gemma 3) is shown covers as well.");
     ui.horizontal(|ui| {
@@ -2370,6 +2414,22 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
     }
 
     if !app.ai.stats_open {
+        app.view_sidebar_key(&ctx);
+    }
+    if !app.ai.stats_open && app.ai.show_settings {
+        crate::library::settings_side(ui, "ai_settings", SETTINGS, 380.0, |ui| {
+            crate::library::settings_part(ui, "Model server", "", |ui| {
+                server_settings(app, ui, &ctx)
+            });
+            let title = if llm::instructions_edited(&app.conn, step.task()) {
+                "Instructions (your own)"
+            } else {
+                "Instructions"
+            };
+            crate::library::settings_part(ui, title, "", |ui| instructions_settings(app, ui, step));
+        });
+    }
+    if !app.ai.stats_open {
         crate::library::side_or_bottom(&ctx, "ai_details", 460.0).show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -2404,21 +2464,6 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                             }
                         }
                     }
-                    ui.add_space(10.0);
-                    ui.separator();
-                    let edited = if llm::instructions_edited(&app.conn, step.task()) {
-                        " (your own)"
-                    } else {
-                        ""
-                    };
-                    egui::CollapsingHeader::new(
-                        egui::RichText::new(format!("Instructions{edited}")).strong(),
-                    )
-                    .id_salt("ai-instructions")
-                    .show(ui, |ui| instructions_settings(app, ui, step));
-                    egui::CollapsingHeader::new(egui::RichText::new("Model server").strong())
-                        .default_open(app.ai.model.trim().is_empty())
-                        .show(ui, |ui| server_settings(app, ui, &ctx));
                 });
         });
     }
@@ -2427,6 +2472,11 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             if ui.button("Back to library").clicked() {
                 app.ai.open = false;
+            }
+            if !app.ai.stats_open
+                && crate::library::settings_toggle(app, ui, SETTINGS, app.ai.show_settings)
+            {
+                app.toggle_sidebar();
             }
             ui.separator();
             // The steps, in the workflow's order, with what each has waiting to be asked about.
@@ -2488,7 +2538,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                 if ui
                     .add_enabled(!app.ai.model.trim().is_empty(), egui::Button::new("Check with the model"))
                     .on_hover_text(format!("{what}. A few seconds each, in the background"))
-                    .on_disabled_hover_text("Choose a model first (Model server, at the side)")
+                    .on_disabled_hover_text("Choose a model first (AI check settings → Model server)")
                     .clicked()
                 {
                     app.ai_run(&ctx, step);

@@ -1019,3 +1019,35 @@ fn one_way_at_its_limit_does_not_hold_up_the_other() {
     assert!(matches!(step(&conn, &s, &more, NOW + 3), Step::Queued(_)));
     assert_eq!((mode(&conn, 103).as_str(), s.asked()), ("", 2));
 }
+
+#[test]
+fn downloads_queued_here_are_told_from_those_added_by_hand() {
+    use pandeh_lookup::{download, newer};
+    let (_tmp, conn) = library(&[1]);
+    let s = site();
+    s.gallery(101, 10, "200 GP");
+    let rules = Rules {
+        gallery_gp: 1000,
+        day_gp: 1000,
+        ..Rules::default()
+    };
+    let queued = step(&conn, &s, &rules, NOW);
+    assert!(matches!(queued, Step::Queued(_)), "{queued:?}");
+    assert!(newer::by_itself(&conn, &link(101)));
+    assert_eq!(download::unfinished(&conn), 1);
+    assert_eq!(download::unfinished_by_hand(&conn), 0);
+    // Another gallery, one of another site with the same number, and a link on its own.
+    for (i, page) in [
+        "https://e-hentai.org/g/555/abcdef0123/",
+        "https://koakuma.example.invalid/g/101/abcdef0123",
+        "",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(!newer::by_itself(&conn, page), "{page}");
+        download::add(&conn, &format!("https://x.invalid/{i}"), page, "By hand").unwrap();
+    }
+    assert_eq!(download::unfinished(&conn), 4);
+    assert_eq!(download::unfinished_by_hand(&conn), 3);
+}

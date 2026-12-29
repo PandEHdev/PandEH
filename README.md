@@ -1,4 +1,4 @@
-<p align="center"><img src="crates/app/assets/icon-256.png" width="128" alt="PandEH icon: a crying cartoon panda"></p>
+<p align="center"><img src="docs/banner.png" width="310" alt="PandEH - The EH makes it sound cool: a crying cartoon panda"></p>
 
 # PandEH
 
@@ -45,7 +45,7 @@ It's a single Windows program, written in Rust with a GPU-drawn interface (egui)
 - Paced to stay well within each site's limits: a queue that survives restarts, a daily cap, back-off on errors, and a full stop on a ban notice.
 - Optional sign-ins (for ExHentai, favorites, Koakuma and HentaiNexus downloads) are kept in Windows Credential Manager and sent only to their own site.
 
-**AI check** (optional)
+**AI check** (experimental, off until you switch it on in Settings → Tools)
 - A language model, on your own computer by default (Ollama, for one), goes through the galleries waiting for review and suggests an answer for each. Nothing changes until you accept it.
 
 **Browser companion and downloads**

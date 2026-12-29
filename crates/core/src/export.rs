@@ -6,7 +6,7 @@
 //! - Export with metadata: a copy of selected galleries, as a folder or .cbz,
 //!   with `ComicInfo.xml` and `info.json` included. Originals are not touched.
 
-use crate::{collections, tags};
+use crate::{collections, styles, tags};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -95,7 +95,8 @@ pub fn export_library_for(conn: &Connection, only: Option<&[i64]>) -> Result<Val
         "collections": cols,
         "saved_searches": searches,
     });
-    // The whole library also carries its folders and settings, for setting up another computer.
+    // The whole library also carries its folders, settings and tag highlights, for setting up
+    // another computer.
     if only.is_none() {
         let folders: Vec<Value> = crate::db::list_roots(conn)?
             .into_iter()
@@ -112,14 +113,79 @@ pub fn export_library_for(conn: &Connection, only: Option<&[i64]>) -> Result<Val
         }
         doc["folders"] = Value::Array(folders);
         doc["settings"] = Value::Object(settings);
+        doc["tag_highlights"] = highlights(conn)?;
     }
     Ok(doc)
+}
+
+/// Every tagset with its tags, as in Tag highlights.
+fn highlights(conn: &Connection) -> Result<Value> {
+    let mut sets = Vec::new();
+    for set in styles::tagsets(conn)? {
+        let tags: Vec<Value> = styles::styles(conn, set.id)?
+            .into_iter()
+            .map(|s| {
+                json!({"namespace": s.namespace, "name": s.name, "color": s.color,
+                    "weight": s.weight, "hidden": s.hidden, "watched": s.watched})
+            })
+            .collect();
+        sets.push(
+            json!({"name": set.name, "enabled": set.enabled, "color": set.color, "tags": tags}),
+        );
+    }
+    Ok(Value::Array(sets))
+}
+
+/// Tag highlights from an export. A tagset that isn't here, or that nobody has changed, comes
+/// in as it was; one in use here only gets the tags it lacks.
+fn merge_highlights(conn: &Connection, doc: &Value) -> Result<()> {
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    for set in list(&doc["tag_highlights"]) {
+        let Some(name) = set["name"].as_str().filter(|n| !n.trim().is_empty()) else {
+            continue;
+        };
+        let id = styles::create_tagset(conn, name)?;
+        let here = styles::styles(conn, id)?;
+        let mut have: std::collections::HashSet<String> = here.iter().map(|s| s.label()).collect();
+        // A new library's own tagset lists the categories, each in its usual colour.
+        if here.iter().all(styles::is_usual_category) {
+            for s in &here {
+                styles::delete_style(conn, id, s.tag_id)?;
+            }
+            have.clear();
+            let (on, color) = (set["enabled"].as_bool(), set["color"].as_str());
+            styles::update_tagset(conn, id, name, on.unwrap_or(true), color.unwrap_or(""))?;
+        }
+        for t in list(&set["tags"]) {
+            let (ns, tag) = (t["namespace"].as_str(), t["name"].as_str());
+            let label = tags::label(ns.unwrap_or(""), tag.unwrap_or(""));
+            if tag.is_none_or(|t| t.trim().is_empty()) || !have.insert(label.clone()) {
+                continue;
+            }
+            let flag = |k: &str| t[k].as_bool().unwrap_or(false);
+            let color = t["color"].as_str().unwrap_or("");
+            let weight = t["weight"].as_i64().unwrap_or(10);
+            styles::set_style(conn, id, &label, color, weight, flag("hidden"))?;
+            if flag("watched") {
+                let (ns, tag) = tags::split(&label);
+                let tag_id = conn.query_row(
+                    "SELECT id FROM tags WHERE namespace=?1 AND name=?2",
+                    params![ns, tag],
+                    |r| r.get(0),
+                )?;
+                styles::set_watched(conn, id, tag_id, true)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Settings a library export takes to another computer: preferences only. Not secrets (the
 /// browser companion's key, the lock password), not this computer's own (window places, the
 /// graphics card, the browser program), not running state (image limit counts, a lookup
-/// left running), and not the move destination (a folder number here).
+/// left running), and not the move destination (a folder number here). Of downloading newer
+/// versions by itself, the limits and choices but not whether it is on: it spends GP, so it is
+/// turned on again on each computer.
 const CARRIED_SETTINGS: &[&str] = &[
     "anim_browser_timing",
     "anim_speed",
@@ -153,6 +219,12 @@ const CARRIED_SETTINGS: &[&str] = &[
     "lookup_update_check",
     "mode",
     "move_finished",
+    "newer_day_limit",
+    "newer_day_mb",
+    "newer_free_only",
+    "newer_free_week",
+    "newer_gallery_limit",
+    "newer_way",
     "pack_format",
     "prefetch_inbox",
     "progress_bar",
@@ -237,7 +309,7 @@ fn is_export(doc: &Value) -> bool {
 
 /// Merge an exported library into this database. Galleries are matched by
 /// fingerprint, then by folder name. Nothing is removed: favorites, ratings,
-/// tags, progress and collections are added to what is already there.
+/// tags, progress, collections and tag highlights are added to what is already there.
 pub fn import_library(conn: &mut Connection, doc: &Value) -> Result<ImportReport> {
     merge(conn, doc).map(|(report, _)| report)
 }
@@ -378,6 +450,7 @@ fn merge(conn: &mut Connection, doc: &Value) -> Result<(ImportReport, Vec<Value>
             )?;
         }
     }
+    merge_highlights(&tx, doc)?;
     tx.commit()?;
     Ok((report, unmatched))
 }

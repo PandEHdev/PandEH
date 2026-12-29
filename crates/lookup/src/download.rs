@@ -761,8 +761,20 @@ struct Inner {
     wake: (Mutex<bool>, Condvar),
     quit: AtomicBool,
     /// Told when a download finishes or fails (for the UI).
-    changed: Box<dyn Fn(String) + Send + Sync>,
+    changed: Box<dyn Fn(Ended) + Send + Sync>,
 }
+
+/// A download that ended, for the UI.
+pub struct Ended {
+    /// What came of it, with its name.
+    pub text: String,
+    pub ok: bool,
+    /// A newer version PandEH downloaded by itself, rather than one the user added.
+    pub by_itself: bool,
+}
+
+/// How long removing a download waits for it to let go of its file.
+const LET_GO: Duration = Duration::from_secs(10);
 
 /// Runs the queue in the background for as long as it lives.
 pub struct Manager {
@@ -793,7 +805,7 @@ impl Manager {
         fetch: Arc<dyn Fetch>,
         settings: Settings,
         resume: bool,
-        changed: impl Fn(String) + Send + Sync + 'static,
+        changed: impl Fn(Ended) + Send + Sync + 'static,
     ) -> Result<Manager> {
         let unfinished = if resume {
             "UPDATE downloads SET state='queued' WHERE state='active'"
@@ -844,20 +856,7 @@ impl Manager {
 
     /// Stop a running or queued download; its partial file is kept for resuming.
     pub fn pause(&self, conn: &Connection, id: i64) -> Result<()> {
-        conn.execute(
-            "UPDATE downloads SET state='paused' WHERE id=?1 AND state IN ('queued', 'active')",
-            [id],
-        )?;
-        if let Some(stop) = self
-            .inner
-            .stops
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&id)
-        {
-            stop.store(true, Ordering::Relaxed);
-        }
-        Ok(())
+        self.inner.pause(conn, id)
     }
 
     /// Queue a paused or failed download again (it resumes from its partial file).
@@ -879,33 +878,77 @@ impl Manager {
         Ok(n)
     }
 
-    /// Forget a download. What an unfinished one had fetched is deleted; a finished file is kept.
-    pub fn remove(&self, conn: &Connection, id: i64) -> Result<()> {
-        self.pause(conn, id)?;
+    /// Forget these downloads. What an unfinished one had fetched is deleted; a finished file is
+    /// kept. The work is given back to run on another thread: it waits for the running ones to let
+    /// go of their files, and those can be on a slow share. Returns how many were forgotten.
+    pub fn remover(
+        &self,
+        ids: Vec<i64>,
+    ) -> impl FnOnce(&Connection) -> Result<usize> + Send + 'static {
+        let inner = self.inner.clone();
+        move |conn| {
+            // All of them first, so that none starts in the place of another.
+            for id in &ids {
+                inner.pause(conn, *id)?;
+            }
+            let end = Instant::now() + LET_GO;
+            let busy = || {
+                let stops = inner.stops.lock().unwrap_or_else(|e| e.into_inner());
+                ids.iter().any(|id| stops.contains_key(id))
+            };
+            while busy() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let mut n = 0;
+            for id in &ids {
+                n += usize::from(inner.forget(conn, *id)?);
+            }
+            Ok(n)
+        }
+    }
+}
+
+impl Inner {
+    fn pause(&self, conn: &Connection, id: i64) -> Result<()> {
+        conn.execute(
+            "UPDATE downloads SET state='paused' WHERE id=?1 AND state IN ('queued', 'active')",
+            [id],
+        )?;
+        if let Some(stop) = self
+            .stops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+        {
+            stop.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Take a stopped download off the list, with what it had fetched (unless it finished).
+    fn forget(&self, conn: &Connection, id: i64) -> Result<bool> {
         let row: Option<(String, String)> = conn
             .query_row("SELECT name, state FROM downloads WHERE id=?1", [id], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .optional()?;
-        if let Some((name, state)) = row {
-            if state != "done" {
-                // Give a running worker a moment to let go of the file.
-                std::thread::sleep(Duration::from_millis(300));
-                let dir = self
-                    .inner
-                    .settings
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .dir
-                    .clone();
-                // Both kinds: a number can be given out again once its download is forgotten.
-                let _ = std::fs::remove_file(part_path(&dir, id, &name));
-                let _ = std::fs::remove_dir_all(work_path(&dir, id, &name));
-            }
+        let Some((name, state)) = row else {
+            return Ok(false);
+        };
+        if state != "done" {
+            let dir = self
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .dir
+                .clone();
+            // Both kinds: a number can be given out again once its download is forgotten.
+            let _ = std::fs::remove_file(part_path(&dir, id, &name));
+            let _ = std::fs::remove_dir_all(work_path(&dir, id, &name));
         }
         crate::newer::keep_count(conn, pandeh_core::now_ms())?;
         conn.execute("DELETE FROM downloads WHERE id=?1", [id])?;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1113,8 +1156,8 @@ fn schedule(inner: Arc<Inner>) {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .remove(&id);
-                        if let Some(msg) = outcome {
-                            (worker.changed)(msg);
+                        if let Some(ended) = outcome {
+                            (worker.changed)(ended);
                         }
                         let (lock, cv) = &worker.wake;
                         *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -1148,7 +1191,7 @@ pub(crate) enum Stop {
 }
 
 /// Run one download to its end. Returns a message for the UI when it finishes or fails.
-fn run(inner: &Inner, id: i64, stop: &AtomicBool) -> Option<String> {
+fn run(inner: &Inner, id: i64, stop: &AtomicBool) -> Option<Ended> {
     let conn = pandeh_core::db::open(&inner.db_path).ok()?;
     let (mut url, name, mode): (String, String, String) = conn
         .query_row(
@@ -1158,6 +1201,16 @@ fn run(inner: &Inner, id: i64, stop: &AtomicBool) -> Option<String> {
         )
         .ok()?;
     let _running = L::begin("download", format!("Downloading {name}"));
+    let ended = |ok: bool, text: String| {
+        let page = conn.query_row("SELECT gallery_url FROM downloads WHERE id=?1", [id], |r| {
+            r.get::<_, String>(0)
+        });
+        Some(Ended {
+            text,
+            ok,
+            by_itself: page.is_ok_and(|p| crate::newer::by_itself(&conn, &p)),
+        })
+    };
     let mut failures: i64 = conn
         .query_row("SELECT failures FROM downloads WHERE id=?1", [id], |r| {
             r.get(0)
@@ -1188,7 +1241,7 @@ fn run(inner: &Inner, id: i64, stop: &AtomicBool) -> Option<String> {
                     );
                 }
                 L::info("download", format!("Downloaded {}", dest.display()));
-                return Some(format!("Downloaded {name}"));
+                return ended(true, format!("Downloaded {name}"));
             }
             Err(Stop::Paused) => {
                 let _ = conn.execute("UPDATE downloads SET state=CASE WHEN state='active' THEN 'queued' ELSE state END WHERE id=?1", [id]);
@@ -1225,7 +1278,7 @@ fn run(inner: &Inner, id: i64, stop: &AtomicBool) -> Option<String> {
                     "UPDATE downloads SET state='failed', error=?2 WHERE id=?1",
                     params![id, why],
                 );
-                return Some(format!("Download failed: {name}: {why}"));
+                return ended(false, format!("Download failed: {name}: {why}"));
             }
             Err(Stop::Retry(why)) => {
                 let why = give_up_message(&why, mode == BY_IMAGES);
@@ -1239,7 +1292,7 @@ fn run(inner: &Inner, id: i64, stop: &AtomicBool) -> Option<String> {
                 } else {
                     "download it by hand in the browser"
                 };
-                return Some(format!("Download failed: {name}: {then}"));
+                return ended(false, format!("Download failed: {name}: {then}"));
             }
             Err(Stop::Fail(why)) => {
                 let _ = conn.execute(
@@ -1247,7 +1300,7 @@ fn run(inner: &Inner, id: i64, stop: &AtomicBool) -> Option<String> {
                     params![id, why],
                 );
                 L::warn("download", format!("{name} failed: {why}"));
-                return Some(format!("Download failed: {name}: {why}"));
+                return ended(false, format!("Download failed: {name}: {why}"));
             }
         }
     }
@@ -1706,6 +1759,22 @@ pub fn unfinished(conn: &Connection) -> i64 {
     .unwrap_or(0)
 }
 
+/// The same, without the newer versions PandEH downloads by itself.
+pub fn unfinished_by_hand(conn: &Connection) -> usize {
+    let pages = || -> Result<Vec<String>> {
+        let mut st =
+            conn.prepare("SELECT gallery_url FROM downloads WHERE state IN ('queued', 'active')")?;
+        let pages = st.query_map([], |r| r.get(0))?;
+        Ok(pages.collect::<Result<_, _>>()?)
+    };
+    pages().map_or(0, |pages| {
+        pages
+            .iter()
+            .filter(|p| !crate::newer::by_itself(conn, p))
+            .count()
+    })
+}
+
 /// Whether a download's end message is the site's ban or refusal (see `refused`).
 pub fn is_refusal(msg: &str) -> bool {
     msg.contains(BANNED) || msg.contains(REFUSED)
@@ -2070,7 +2139,8 @@ fn pages_in(work: &Path) -> std::io::Result<(std::collections::HashSet<i64>, u64
 /// own download fetches them in the browser and packs them there, needing no sign-in for
 /// the pictures). PandEH fetches the same pictures, checks each is the size listed
 /// and a picture, and packs them as the site names them (001.webp, 002.webp …). Pictures
-/// already in the work folder are kept, so a pause or a retry carries on.
+/// already in the work folder are kept, so a pause or a retry carries on, and those an older
+/// version here has aren't fetched (`reuse_listed`).
 fn fetch_listed(
     inner: &Inner,
     conn: &Connection,
@@ -2125,16 +2195,18 @@ fn fetch_listed(
     let count = pages.len();
     // As the site numbers them: at least three digits.
     let width = 3.max(count.to_string().len());
+    let file_of = |i: usize| work.join(format!("{:04}-{:0width$}.{}", i + 1, i + 1, pages[i].3));
+    reuse_listed(conn, id, url, &pages, &work, &file_of, stop)?;
     let total: u64 = pages.iter().map(|p| p.2).sum();
     let mut bytes: u64 = 0;
     let started = Instant::now();
     let mut fetched = 0u64;
-    for (i, (n, link, size, ext)) in pages.iter().enumerate() {
+    for (i, (n, link, size, _)) in pages.iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
             return Err(Stop::Paused);
         }
         // "<order>-<the site's name>": in order here; the archive keeps the site's name.
-        let file = work.join(format!("{:04}-{:0width$}.{ext}", i + 1, i + 1));
+        let file = file_of(i);
         if let Ok(m) = std::fs::metadata(&file) {
             bytes += m.len();
             continue;
@@ -2197,6 +2269,72 @@ fn fetch_listed(
     let done_name = final_name(conn, id, url, name, None);
     pack_images((conn, id, url), &work, &s.dir, &done_name, s.cbz)
         .map_err(|e| Stop::Retry(format!("packing the pictures: {e:#}")))
+}
+
+/// The SHA-256 of the picture a Koakuma link is to: its file name there starts with it. None
+/// when it doesn't, so that the picture is fetched as usual.
+fn sha256_in_link(link: &str) -> Option<String> {
+    let name = link.split(['?', '#']).next()?.rsplit('/').next()?;
+    let hex = name.split(['-', '.']).next()?;
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_lowercase())
+}
+
+/// For a newer version of a gallery here, from Koakuma's list of its pictures: put those the
+/// copy here already has into the work folder, so that only the rest are fetched. A page here
+/// is the same one when it is that very file, whatever it is called. The copy is only read.
+fn reuse_listed(
+    conn: &Connection,
+    id: i64,
+    url: &str,
+    pages: &[(i64, String, u64, String)],
+    work: &Path,
+    file_of: &dyn Fn(usize) -> PathBuf,
+    stop: &AtomicBool,
+) -> std::result::Result<(), Stop> {
+    // Once: a retry has them in the folder already.
+    let looked = work.join("looked");
+    if looked.exists() {
+        return Ok(());
+    }
+    // Where each file goes: a picture used twice is one file.
+    let mut wanted: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, p) in pages.iter().enumerate() {
+        if let Some(sha) = sha256_in_link(&p.1) {
+            wanted.entry(sha).or_default().push(i);
+        }
+    }
+    let Some((copy, folder)) = older_here(conn, id, url).filter(|_| !wanted.is_empty()) else {
+        return Ok(());
+    };
+    let mut taken = 0;
+    for (i, p) in copy.pages.iter().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            return Err(Stop::Paused);
+        }
+        L::progress(format!(
+            "Looking for pages {folder} already has: {} of {}",
+            i + 1,
+            copy.pages.len()
+        ));
+        let Some(bytes) = copy.read(&p.filename)? else {
+            continue;
+        };
+        for at in wanted
+            .remove(&pandeh_core::filehash::sha256(&bytes))
+            .unwrap_or_default()
+        {
+            taken += usize::from(keep_page(&file_of(at), &bytes)?);
+        }
+    }
+    let _ = std::fs::write(&looked, b"");
+    L::info(
+        "download",
+        format!(
+            "{taken} of {} pages are in {folder} already; fetching the rest",
+            pages.len()
+        ),
+    );
+    Ok(())
 }
 
 /// Every page of a gallery as its site pages list them, and how many it says there are.
@@ -2275,26 +2413,8 @@ impl CopyHere {
         originals: bool,
         list: ListPages,
     ) -> std::result::Result<Option<CopyHere>, Stop> {
-        use pandeh_core::rusqlite;
-        let here: rusqlite::Result<(String, String, i64)> = conn.query_row(
-            &format!(
-                "SELECT {}, g.path, g.kind FROM galleries g JOIN roots r ON r.id=g.root_id WHERE g.id=?1",
-                pandeh_core::db::ROOT_PATH
-            ),
-            [gallery_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        );
-        let (Ok((root, rel, kind)), Ok(pages)) =
-            (here, pandeh_core::query::pages(conn, gallery_id))
-        else {
+        let Some(mut copy) = CopyHere::at(conn, gallery_id) else {
             return Ok(None);
-        };
-        let mut copy = CopyHere {
-            root: root.into(),
-            rel,
-            kind,
-            pages,
-            resized: HashMap::new(),
         };
         let by_images =
             pandeh_core::internal::has(conn, gallery_id, pandeh_core::internal::IMAGE_DOWNLOAD)
@@ -2340,6 +2460,31 @@ impl CopyHere {
         Ok(Some(copy))
     }
 
+    /// The copy `gallery_id` and its pages. None when it is gone.
+    fn at(conn: &Connection, gallery_id: i64) -> Option<CopyHere> {
+        use pandeh_core::rusqlite;
+        let here: rusqlite::Result<(String, String, i64)> = conn.query_row(
+            &format!(
+                "SELECT {}, g.path, g.kind FROM galleries g JOIN roots r ON r.id=g.root_id WHERE g.id=?1",
+                pandeh_core::db::ROOT_PATH
+            ),
+            [gallery_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        );
+        let (Ok((root, rel, kind)), Ok(pages)) =
+            (here, pandeh_core::query::pages(conn, gallery_id))
+        else {
+            return None;
+        };
+        Some(CopyHere {
+            root: root.into(),
+            rel,
+            kind,
+            pages,
+            resized: HashMap::new(),
+        })
+    }
+
     /// A page's file. None when it can't be read or is no picture; an error when nothing here
     /// can be, as when a network drive is away: then its pages aren't missing.
     fn read(&self, name: &str) -> std::result::Result<Option<Vec<u8>>, Stop> {
@@ -2353,6 +2498,43 @@ impl CopyHere {
             ))),
         }
     }
+}
+
+/// The copy here, (id, folder), that download `id` of the gallery `url` is a newer version of.
+fn older_id(conn: &Connection, id: i64, url: &str) -> Option<(i64, String)> {
+    let parent = conn
+        .query_row("SELECT data FROM downloads WHERE id=?1", [id], |r| {
+            r.get::<_, String>(0)
+        })
+        .ok()
+        .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
+        .and_then(|v| v["parent"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    match crate::companion::known(conn, url, &parent) {
+        Ok(Some(crate::companion::Known::OlderVersion { gallery_id, folder })) => {
+            Some((gallery_id, folder))
+        }
+        _ => None,
+    }
+}
+
+/// That copy, to read, and its folder's name.
+fn older_here(conn: &Connection, id: i64, url: &str) -> Option<(CopyHere, String)> {
+    let (gallery_id, folder) = older_id(conn, id, url)?;
+    Some((CopyHere::at(conn, gallery_id)?, folder))
+}
+
+/// Put a page into the work folder as `file`, whole or not at all. False: it is there already.
+fn keep_page(file: &Path, bytes: &[u8]) -> std::result::Result<bool, Stop> {
+    if file.exists() {
+        return Ok(false);
+    }
+    let part = PathBuf::from(format!("{}.part", file.display()));
+    let io = |e: std::io::Error| Stop::Retry(e.to_string());
+    std::fs::write(&part, bytes).map_err(io)?;
+    pandeh_core::platform::sync_file(&part).map_err(io)?;
+    pandeh_core::platform::rename_with_retry(&part, file).map_err(io)?;
+    Ok(true)
 }
 
 /// Image by image is for a newer version with at most this part of its pages new.
@@ -2421,17 +2603,7 @@ fn reuse_pages(
     if looked.exists() {
         return Ok(());
     }
-    let parent = conn
-        .query_row("SELECT data FROM downloads WHERE id=?1", [id], |r| {
-            r.get::<_, String>(0)
-        })
-        .ok()
-        .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
-        .and_then(|v| v["parent"].as_str().map(str::to_string))
-        .unwrap_or_default();
-    let Ok(Some(crate::companion::Known::OlderVersion { gallery_id, folder })) =
-        crate::companion::known(conn, url, &parent)
-    else {
+    let Some((gallery_id, folder)) = older_id(conn, id, url) else {
         return Ok(());
     };
     let Some(copy) = CopyHere::open(conn, gallery_id, url, s.image_originals, list)? else {
@@ -2462,15 +2634,7 @@ fn reuse_pages(
         for x in pages.iter().filter(|x| x.code == code) {
             let stem = x.name.rsplit_once('.').map_or(x.name.as_str(), |(s, _)| s);
             let file = work.join(format!("{:04}-{}.{ext}", x.page, safe_name(stem)));
-            if file.exists() {
-                continue;
-            }
-            let part = PathBuf::from(format!("{}.part", file.display()));
-            let io = |e: std::io::Error| Stop::Retry(e.to_string());
-            std::fs::write(&part, &bytes).map_err(io)?;
-            pandeh_core::platform::sync_file(&part).map_err(io)?;
-            pandeh_core::platform::rename_with_retry(&part, &file).map_err(io)?;
-            taken += 1;
+            taken += usize::from(keep_page(&file, &bytes)?);
         }
     }
     let _ = std::fs::write(&looked, b"");

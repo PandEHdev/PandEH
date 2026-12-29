@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PandEH companion
 // @namespace    pandeh
-// @version      1.68
+// @version      1.69
 // @description  Sends the gallery you are looking at to PandEH on this computer, so downloads link up and get their tags without PandEH searching the site.
 // @match        https://e-hentai.org/*
 // @match        https://exhentai.org/*
@@ -1277,12 +1277,13 @@
 
   if (KOAKUMA.indexOf(location.hostname.replace(/^www\./, '')) >= 0) {
     const GALLERY = /^\/g\/(\d+)(?:\/([0-9a-f]+))?(?:[\/?#]|$)/;
-    // What the API said about the gallery on this page: { id, g } (g null while asking or when it can't).
-    let api = { id: null, g: null };
+    // What the API said about the gallery on this page: { id, g, ready } (g null while asking or
+    // when it can't; ready is done once it answered, failed, or took too long to wait for).
+    let api = { id: null, g: null, ready: Promise.resolve() };
     function readApi(id) {
       if (api.id === id) return;
-      api = { id: id, g: null };
-      fetch('/api/v1/galleries/' + id, { credentials: 'same-origin', headers: { Accept: 'application/vnd.api+json' } })
+      api = { id: id, g: null, ready: null };
+      const asked = fetch('/api/v1/galleries/' + id, { credentials: 'same-origin', headers: { Accept: 'application/vnd.api+json' } })
         .then(function (r) { return r.ok ? r.json() : null; })
         .then(function (doc) {
           if (!doc || !doc.data || api.id !== id) return;
@@ -1297,10 +1298,20 @@
           });
           if (a.language && a.language.name) tags.push('language:' + a.language.name.toLowerCase());
           const cover = a.cover && a.cover.url ? (a.cover.url.charAt(0) === '/' ? location.origin + a.cover.url : a.cover.url) : '';
-          api.g = { title: a.title || '', pages: a.pages || 0, category: (a.category && a.category.name) || '', tags: tags, thumb: cover };
+          // The version before this one, and the newest: PandEH then knows which copy this replaces.
+          const version = function (rel) {
+            const r = (doc.data.relationships || {})[rel];
+            const n = r && r.data && String(r.data.id);
+            return n && /^\d+$/.test(n) && n !== id ? location.origin + '/g/' + n : '';
+          };
+          api.g = {
+            title: a.title || '', pages: a.pages || 0, category: (a.category && a.category.name) || '', tags: tags, thumb: cover,
+            parent: version('previous_version'), newest: version('newer_version'),
+          };
           build();
         })
         .catch(function () { /* the page alone will do */ });
+      api.ready = Promise.race([asked, new Promise(function (done) { setTimeout(done, 8000); })]);
     }
 
     function galleryHeader() {
@@ -1330,6 +1341,8 @@
         g.category = g.category || a.category;
         g.thumb = g.thumb || a.thumb;
         a.tags.forEach(function (t) { if (g.tags.indexOf(t) < 0) g.tags.push(t); });
+        g.parent = g.parent || a.parent;
+        if (a.newest && g.newer.indexOf(a.newest) < 0) g.newer.push(a.newest);
       }
       return g;
     }
@@ -1462,6 +1475,7 @@
     let builtFor = ''; // the page the panel was built for
     let panel = null;
     let status = null;
+    let startList = null; // what the panel's Download with PandEH does
     function build() {
       const m = location.pathname.match(GALLERY);
       if (m) readApi(m[1]);
@@ -1501,16 +1515,22 @@
       // size), which its Download then fetches and packs in the browser. "Download with
       // PandEH" sends that list instead, and PandEH fetches and packs them.
       const gid = (location.pathname.match(GALLERY) || [])[1];
+      startList = null;
       if (gid) {
         const fetchIt = document.createElement('button');
         fetchIt.type = 'button';
         fetchIt.className = send.className;
         fetchIt.style.marginLeft = '6px';
         fetchIt.textContent = 'Download with PandEH';
-        fetchIt.addEventListener('click', function () {
+        startList = function () {
+          status.textContent = 'Reading the download list…';
+          // With the version before this one, so that PandEH takes the pages it has from there.
+          api.ready.then(function () { if (api.id === gid) fetchList(); });
+        };
+        fetchIt.addEventListener('click', startList);
+        const fetchList = function () {
           const g = readForClick();
           if (!g) return;
-          status.textContent = 'Reading the download list…';
           const pageUrl = '/g/' + gid + '/download';
           fetch(pageUrl, { credentials: 'same-origin' })
             .then(function (r) {
@@ -1555,7 +1575,7 @@
               status.appendChild(open);
               status.appendChild(document.createTextNode(', pass the check there (or use the site\x27s Download once), then click Download with PandEH again.'));
             });
-        });
+        };
         panel.appendChild(fetchIt);
         // Its torrents, from the gallery page itself: the Torrents tab's count says whether it
         // has any; clicked, the tab is read in the background and its torrent sent (several:
@@ -1614,15 +1634,22 @@
       actions.parentNode.insertBefore(panel, actions.nextSibling);
       // Is it in the library already (by its link, or its E-Hentai original in the links
       // row)? Nothing is said when PandEH is not running.
-      let g = null;
-      try { g = readGallery(); } catch (e) { /* said when a button is clicked */ }
-      if (g) {
+      const said = status;
+      api.ready.then(function () {
+        if (status !== said || api.id !== gid) return; // another gallery's page by now
+        let g = null;
+        try { g = readGallery(); } catch (e) { /* said when a button is clicked */ }
+        if (!g) return;
         askStatus(g, function (v, err) {
+          // Said once only, so started even if the site drew the page again meanwhile.
+          if (v && v.download && api.id === gid && startList) startNewest(g, v);
+          if (status !== said) return;
           if (err || !v || !v.known) {
             if (staleNote(v)) { status.textContent = staleNote(v).trim(); linkStale(status, v); }
             return;
           }
-          status.textContent = v.text + '.' + staleNote(v); linkStale(status, v);
+          if (!v.download) status.textContent = v.text + '.' + staleNote(v);
+          linkStale(status, v);
           status.style.fontWeight = 'bold';
           openOnClick(status, v);
           // The cover gets the listing's border: in the library, likely so, or an older version is.
@@ -1635,13 +1662,26 @@
             frame.title = v.text;
           }
         });
-      }
+      });
+    }
+
+    // Opened by Download the newest version in PandEH (which says so once, just after that
+    // click): starts Download with PandEH by itself. A newer one still, uploaded since PandEH
+    // last looked, is opened instead.
+    function startNewest(g, v) {
+      const number = function (url) { return parseInt((url.match(/\/g\/(\d+)/) || [])[1], 10) || 0; };
+      const newest = g.newer.reduce(function (a, b) { return number(b) > number(a) ? b : a; }, g.url);
+      if (number(newest) <= number(g.url)) return startList();
+      call('/api/newest', { url: g.url, newest: newest }, function (r, err) {
+        if (err) return (status.textContent = v.text + '. The site has a newer one still, listed on this page.');
+        location.href = newest;
+      });
     }
 
     // The site's Download: tell PandEH, and let the site carry on.
     document.addEventListener('click', function (ev) {
       const b = ev.target.closest && ev.target.closest('button, a');
-      if (!isDownload(b) || !galleryHeader() || !galleryHeader().contains(b)) return;
+      if (!isDownload(b) || (panel && panel.contains(b)) || !galleryHeader() || !galleryHeader().contains(b)) return;
       const g = readGallery();
       if (!g) return;
       call('/api/gallery', { gallery: g }, function (v, err) {

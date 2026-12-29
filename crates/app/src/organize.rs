@@ -666,9 +666,39 @@ impl App {
             pandeh_core::db::get_setting(&self.conn, "hide_sidebar").is_some_and(|s| s == "1");
     }
 
+    /// The sidebar of what is shown: a view's settings, or the library's own.
     pub fn toggle_sidebar(&mut self) {
+        if self.downloads.open {
+            self.downloads.show_settings = !self.downloads.show_settings;
+            let on = self.downloads.show_settings as u8;
+            return self.save_setting("downloads_sidebar", on.to_string());
+        }
+        if self.ai.open {
+            self.ai.show_settings = !self.ai.show_settings;
+            let on = self.ai.show_settings as u8;
+            return self.save_setting("ai_sidebar", on.to_string());
+        }
         self.org.hide_sidebar = !self.org.hide_sidebar;
         self.save_setting("hide_sidebar", (self.org.hide_sidebar as u8).to_string());
+    }
+
+    /// The Sidebar key in a view with settings of its own, where the library's keys aren't
+    /// read. Not while typing or with another window open.
+    pub fn view_sidebar_key(&mut self, ctx: &egui::Context) {
+        use crate::keys::Scope;
+        let busy = ctx.memory(|m| m.focused().is_some())
+            || self.tools.settings_open
+            || self.tools.open
+            || self.roots_dialog.open
+            || self.shortcuts.open;
+        if !busy
+            && self
+                .bindings
+                .triggered(ctx, Scope::Library)
+                .contains(&Action::ToggleSidebar)
+        {
+            self.toggle_sidebar();
+        }
     }
 
     pub fn toggle_details(&mut self) {
@@ -1604,6 +1634,7 @@ impl App {
     /// replace these copies, the nearest to it first.
     pub fn get_newest(&mut self, ctx: &egui::Context, copies: &[i64], url: &str) {
         let now = pandeh_core::now_ms();
+        let koakuma = on_koakuma(url);
         let noted = pandeh_lookup::companion::want_newer_for(&self.conn, copies, url, now);
         self.status = Some(match noted {
             Ok(()) if self.companion.server.is_some() => {
@@ -1611,13 +1642,23 @@ impl App {
                     1 => "this copy".to_string(),
                     n => format!("these {n} copies"),
                 };
-                format!("Opened in your browser: pick the archive there, then Download with PandEH. It replaces {which} once it's in the library.")
+                if koakuma {
+                    format!("Opened in your browser, where the companion starts the download. It replaces {which} once it's in the library.")
+                } else {
+                    format!("Opened in your browser: pick the archive there, then Download with PandEH. It replaces {which} once it's in the library.")
+                }
             }
             Ok(()) => "Opened in your browser. The browser companion is off, so download it there yourself (Settings → Browser companion turns it on).".into(),
             Err(e) => format!("Could not note which copy it replaces: {e:#}"),
         });
         ctx.open_url(egui::OpenUrl::new_tab(url));
     }
+}
+
+/// Whether a newer version is on Koakuma, where the companion sends PandEH the pictures' list
+/// and there is no archive to choose.
+pub fn on_koakuma(url: &str) -> bool {
+    pandeh_lookup::recognise(url).is_some_and(|(p, _)| p.site() == pandeh_lookup::schale::SITE)
 }
 
 /// Under the title in Details: the site's newer version (with its link) and the
@@ -1631,13 +1672,16 @@ fn version_notes(
 ) {
     const AMBER: Color32 = Color32::from_rgb(235, 175, 60);
     let place = pandeh_core::chain::place(&app.conn, gid).ok().flatten();
+    let newest = pandeh_core::chain::newest_on_site(&app.conn, gid)
+        .ok()
+        .flatten();
     let off = app.tools.updates_off.contains(&gid);
     let mut turn: Option<bool> = None;
     let mut update_way = None;
     if off {
         ui.horizontal_wrapped(|ui| {
             ui.weak("Updates are off for this gallery.");
-            if let Some(url) = place.as_ref().and_then(|p| p.newest_on_site.as_ref()) {
+            if let Some(url) = &newest {
                 ui.hyperlink_to("The site has a newer version", url)
                     .on_hover_text(url);
             }
@@ -1652,7 +1696,7 @@ fn version_notes(
             turn = Some(true);
         }
     }
-    match place.as_ref().and_then(|p| p.newest_on_site.clone()) {
+    match newest {
         _ if off => {}
         Some(url) => {
             ui.horizontal_wrapped(|ui| {
@@ -1660,8 +1704,14 @@ fn version_notes(
                 ui.hyperlink_to("Open the newest version", &url)
                     .on_hover_text(&url);
             });
-            let tip = "Opens it in your browser, where the companion goes on to the archive choices: pick one, then Download with PandEH. \
-                       Once it's in the library, your rating, tags, collections and reading place move to it, and this copy goes to the delete queue";
+            let koakuma = on_koakuma(&url);
+            let tip = if koakuma {
+                "Opens it in your browser, where the companion starts the download by itself. Pages this copy already has aren't downloaded again. \
+                 Once it's in the library, your rating, tags, collections and reading place move to it, and this copy goes to the delete queue"
+            } else {
+                "Opens it in your browser, where the companion goes on to the archive choices: pick one, then Download with PandEH. \
+                       Once it's in the library, your rating, tags, collections and reading place move to it, and this copy goes to the delete queue"
+            };
             if ui
                 .button("Download the newest version")
                 .on_hover_text(tip)
@@ -1677,6 +1727,10 @@ fn version_notes(
                 {
                     turn = Some(false);
                 }
+                // Only E-Hentai's are downloaded by themselves.
+                if koakuma {
+                    return;
+                }
                 let button = egui::Button::new("How to update").small();
                 let (resp, inner) = egui::containers::menu::MenuButton::from_button(button)
                     .ui(ui, |ui| app.update_way_menu(ui, &[gid]));
@@ -1687,7 +1741,7 @@ fn version_notes(
         // Matched before its versions were read: the page count says so, less surely.
         None if newer_version => {
             ui.colored_label(AMBER, "The site likely has a newer version of this gallery.")
-                .on_hover_text("The background update check, or Refresh linked in the Lookup view, reads its versions and gives the link to the newest (on Koakuma, the gallery's page has it).");
+                .on_hover_text("The background update check, or Refresh linked in the Lookup view, reads its versions and gives the link to the newest.");
         }
         None => {}
     }

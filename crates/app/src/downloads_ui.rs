@@ -17,6 +17,8 @@ const CLEAR_DAYS_MAX: u32 = 3650;
 
 pub struct DownloadsUi {
     pub open: bool,
+    /// Its settings are shown, on the left.
+    pub show_settings: bool,
     manager: Option<Manager>,
     pub dir: String,
     /// Automatic: downloads go to the library's folder (the first inbox, else the first library
@@ -44,6 +46,11 @@ pub struct DownloadsUi {
     add_url: String,
     /// The download whose details are shown.
     selected: Option<i64>,
+    /// The rows picked (Ctrl or Shift for more than one), which the buttons act on.
+    picked: std::collections::HashSet<i64>,
+    anchor: Option<i64>,
+    /// Unfinished downloads to delete, once the answer is yes.
+    deleting: Option<Vec<i64>>,
     rows: Option<(Vec<Row>, Instant)>,
     /// A finished download arrived while a scan was running: scan again after it.
     pub rescan: bool,
@@ -72,9 +79,13 @@ impl Default for DownloadsUi {
             clear_days: 30,
             torrent_watch: String::new(),
             torrent_feed: false,
+            show_settings: false,
             cleared_at: None,
             add_url: String::new(),
             selected: None,
+            picked: Default::default(),
+            anchor: None,
+            deleting: None,
             rows: None,
             rescan: false,
             renaming: None,
@@ -116,6 +127,8 @@ impl App {
             .clamp(1, CLEAR_DAYS_MAX);
         self.downloads.torrent_watch =
             get(pandeh_lookup::torrents::WATCH_SETTING).unwrap_or_default();
+        self.downloads.show_settings =
+            pandeh_core::db::get_setting(&self.conn, "downloads_sidebar").as_deref() == Some("1");
         self.downloads.torrent_feed =
             get(pandeh_lookup::torrents::FEED_SETTING).is_some_and(|s| s == "1");
         if self.args.demo_downloads {
@@ -133,8 +146,8 @@ impl App {
             Arc::new(download::HttpFetch::default()),
             self.download_settings(),
             self.downloads.resume && !scripted,
-            move |msg| {
-                let _ = tx.send(Event::DownloadEnded(msg));
+            move |ended| {
+                let _ = tx.send(Event::DownloadEnded(ended));
                 if let Some(ctx) = &ctx {
                     ctx.request_repaint();
                 }
@@ -310,36 +323,22 @@ impl App {
     }
 
     /// A download finished (or failed): pick it up with a scan.
-    pub fn download_ended(&mut self, ctx: &egui::Context, msg: String) {
-        // A ban, or the last download ending. The notification leaves out the gallery's name.
+    pub fn download_ended(&mut self, ctx: &egui::Context, ended: download::Ended) {
+        let msg = ended.text.clone();
         if download::is_refusal(&msg) {
-            let ping = crate::notify::Ping {
-                text: msg.clone(),
-                title: "Downloads stopped",
-                body: "The site banned this connection; see Downloads for when it ends.".into(),
-                critical: true,
-            };
-            self.ping(ctx, ping);
-        } else if download::unfinished(&self.conn) == 0 {
-            let failed: i64 = self
-                .conn
-                .query_row(
-                    "SELECT COUNT(*) FROM downloads WHERE state='failed'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            let body = match failed {
-                0 => "All downloads have ended.".to_string(),
-                n => format!("All downloads have ended; {n} in the list failed (see Downloads)."),
-            };
-            let ping = crate::notify::Ping {
-                text: format!("Downloads finished. The last: {msg}"),
-                title: "Downloads finished",
-                body,
-                critical: false,
-            };
-            self.ping(ctx, ping);
+            // Said at once, but not for each of those it stops.
+            if self.notify.ends.stop_is_news(Instant::now()) {
+                let ping = crate::notify::Ping {
+                    about: crate::notify::About::NeedsYou,
+                    text: msg.clone(),
+                    title: "Downloads stopped",
+                    body: "The site banned this connection; see Downloads for when it ends.".into(),
+                    critical: true,
+                };
+                self.ping(ctx, ping);
+            }
+        } else if self.notify.wants(&ended) {
+            self.notify.ends.add(&ended, Instant::now());
         }
         self.status = Some(msg);
         self.downloads.rows = None;
@@ -548,6 +547,45 @@ impl App {
         }
     }
 
+    /// Pause, resume or remove these downloads.
+    fn act_on_downloads(&mut self, ctx: &egui::Context, ids: Vec<i64>, what: Act) {
+        let Some(m) = &self.downloads.manager else {
+            return;
+        };
+        self.downloads.rows = None;
+        if what == Act::Remove {
+            let remove = m.remover(ids);
+            return self.job(
+                ctx,
+                "Removing downloads",
+                crate::jobs::MANY,
+                move |conn| remove(conn),
+                |app, _, result| {
+                    if let Err(e) = result {
+                        app.status = Some(format!("Could not remove them all: {e:#}"));
+                    }
+                    app.downloads.rows = None;
+                },
+            );
+        }
+        // One write for all of them, then the queue looks again.
+        let all = || -> anyhow::Result<()> {
+            let tx = self.conn.unchecked_transaction()?;
+            for id in &ids {
+                match what {
+                    Act::Pause => m.pause(&tx, *id)?,
+                    _ => m.resume(&tx, *id)?,
+                }
+            }
+            tx.commit()?;
+            m.wake();
+            Ok(())
+        };
+        if let Err(e) = all() {
+            self.status = Some(format!("Could not change the downloads: {e:#}"));
+        }
+    }
+
     fn download_rows(&mut self) -> Vec<Row> {
         self.clear_old_downloads();
         if self
@@ -610,58 +648,120 @@ fn state_text(r: &Row, live: Option<download::Live>) -> (String, Option<Color32>
     }
 }
 
-/// Actions on one download, from its buttons or its right-click menu.
+/// Actions on downloads, from the buttons or the right-click menu.
 #[derive(Clone, Copy, PartialEq)]
 enum Act {
     Pause,
     Resume,
+    /// Off the list; an unfinished one's files go too.
     Remove,
 }
 
-// Each state's button is drawn in its arm's body: clippy would move "Retry" into a match
-// guard, which hides that the button is always drawn.
-#[allow(clippy::collapsible_match)]
-fn act_buttons(ui: &mut egui::Ui, r: &Row, act: &mut Option<(i64, Act)>) {
-    match r.state.as_str() {
-        "active" | "queued" => {
-            if ui.button("Pause").clicked() {
-                *act = Some((r.id, Act::Pause));
-            }
+/// Held because the library has the gallery: it waits for a decision.
+fn held(r: &Row) -> bool {
+    r.state == "paused" && r.done == 0 && r.note.starts_with("Already")
+}
+
+/// The buttons for these downloads: each acts on those it fits, and says how many when
+/// several are picked.
+fn act_buttons(ui: &mut egui::Ui, rows: &[&Row], act: &mut Option<(Vec<i64>, Act)>) {
+    let mut button = |label: &str, hint: &str, what: Act, fits: &dyn Fn(&Row) -> bool| {
+        let ids: Vec<i64> = rows.iter().filter(|r| fits(r)).map(|r| r.id).collect();
+        if ids.is_empty() {
+            return;
         }
-        "paused" if r.done == 0 && r.note.starts_with("Already") => {
-            if ui.button("Download anyway").clicked() {
-                *act = Some((r.id, Act::Resume));
-            }
-        }
-        "paused" => {
-            if ui.button("Resume").clicked() {
-                *act = Some((r.id, Act::Resume));
-            }
-        }
-        "failed" => {
-            if ui.button("Retry").on_hover_text("One more try, resuming from what was downloaded if the server allows it. Each try counts against the archive server's allowance for this gallery.").clicked() {
-                *act = Some((r.id, Act::Resume));
-            }
-        }
-        _ => {}
-    }
-    let done = r.state == "done";
-    let hint = if done {
-        "Off the Downloads list only: the file and the gallery in your library stay"
-    } else {
-        "Stops it, deletes what was downloaded so far and takes it off the Downloads list"
-    };
-    if ui
-        .button(if done {
-            "Remove from Downloads"
+        let resp = ui.button(if rows.len() > 1 {
+            format!("{label} ({})", ids.len())
         } else {
-            "Stop and delete"
-        })
-        .on_hover_text(hint)
-        .clicked()
-    {
-        *act = Some((r.id, Act::Remove));
+            label.to_string()
+        });
+        let resp = if hint.is_empty() {
+            resp
+        } else {
+            resp.on_hover_text(hint)
+        };
+        if resp.clicked() {
+            *act = Some((ids, what));
+        }
+    };
+    button("Pause", "", Act::Pause, &|r| {
+        matches!(r.state.as_str(), "active" | "queued")
+    });
+    button("Download anyway", "", Act::Resume, &held);
+    button("Resume", "", Act::Resume, &|r| {
+        r.state == "paused" && !held(r)
+    });
+    // What a retry costs depends on how it is downloaded.
+    let failed = |r: &Row| r.state == "failed";
+    let archives = rows.iter().any(|r| failed(r) && !r.by_images);
+    let images = rows.iter().any(|r| failed(r) && r.by_images);
+    let hint = [
+        (images, "Image by image: carries on with the pages that are missing."),
+        (archives, "Archives: one more try, resuming from what was downloaded if the server allows it. Each try counts against the archive server's allowance for this gallery."),
+    ]
+    .iter()
+    .filter(|(any, _)| *any)
+    .map(|(_, text)| *text)
+    .collect::<Vec<_>>()
+    .join("\n");
+    button("Retry", &hint, Act::Resume, &failed);
+    button(
+        "Remove from Downloads",
+        "Off the Downloads list only: the file and the gallery in your library stay",
+        Act::Remove,
+        &|r| r.state == "done",
+    );
+    button(
+        "Stop and delete",
+        "Stops it, deletes what was downloaded so far and takes it off the Downloads list. Asks first if there is anything to delete",
+        Act::Remove,
+        &|r| r.state != "done",
+    );
+}
+
+/// Asks before what unfinished downloads had fetched is deleted. Returns them once the
+/// answer is yes.
+fn delete_window(app: &mut App, ctx: &egui::Context, rows: &[Row]) -> Option<Vec<i64>> {
+    let ids = app.downloads.deleting.take()?;
+    // Finished or gone while the question was open: nothing of it is deleted.
+    let these: Vec<&Row> = rows
+        .iter()
+        .filter(|r| ids.contains(&r.id) && r.state != "done")
+        .collect();
+    if these.is_empty() {
+        return None;
     }
+    let choice = egui::Modal::new(egui::Id::unique("delete-downloads")).show(ctx, |ui| {
+        ui.set_max_width(480.0);
+        ui.heading(if these.len() == 1 {
+            "Stop and delete this download?".to_string()
+        } else {
+            format!("Stop and delete {} downloads?", these.len())
+        });
+        ui.add_space(4.0);
+        for r in these.iter().take(5) {
+            ui.label(&r.name);
+        }
+        if these.len() > 5 {
+            ui.weak(format!("and {} more", these.len() - 5));
+        }
+        ui.add_space(6.0);
+        let fetched: u64 = these.iter().map(|r| r.done).sum();
+        ui.colored_label(
+            WARN,
+            format!(
+                "What was downloaded so far ({}) is deleted PERMANENTLY: no restoring from the Recycle Bin.",
+                size(fetched)
+            ),
+        );
+        crate::tools::delete_buttons(ui)
+    });
+    match choice.inner {
+        Some(true) => return Some(these.iter().map(|r| r.id).collect()),
+        Some(false) => {}
+        None => app.downloads.deleting = Some(ids),
+    }
+    None
 }
 
 const ROW_H: f32 = 30.0;
@@ -778,15 +878,37 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
             .or(rows.last())
             .map(|r| r.id);
     }
-    let mut act: Option<(i64, Act)> = None;
+    // Picks that have left the list drop out.
+    app.downloads
+        .picked
+        .retain(|id| rows.iter().any(|r| r.id == *id));
+    if let (1, Some(id)) = (
+        app.downloads.picked.len(),
+        app.downloads.picked.iter().next(),
+    ) {
+        app.downloads.selected = Some(*id);
+    }
+    let mut act: Option<(Vec<i64>, Act)> = None;
     let mut open: Option<String> = None;
 
+    app.view_sidebar_key(ui.ctx());
+    if app.downloads.show_settings {
+        crate::library::settings_side(ui, "download_settings", SETTINGS, 320.0, |ui| {
+            settings_body(app, ui, false)
+        });
+    }
     crate::library::side_or_bottom(ui.ctx(), "download_details", 320.0).show(ui, |ui| {
-        egui::Panel::bottom("download_settings").show(ui, |ui| settings(app, ui));
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    let picked: Vec<&Row> = rows
+                        .iter()
+                        .filter(|r| app.downloads.picked.contains(&r.id))
+                        .collect();
+                    if picked.len() > 1 {
+                        return picked_details(ui, &picked, &mut act);
+                    }
                     match rows.iter().find(|r| Some(r.id) == app.downloads.selected) {
                         Some(r) => details(app, ui, r, live.get(&r.id).copied(), &mut act),
                         None => {
@@ -800,9 +922,12 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
 
     egui::CentralPanel::default().show(ui, |ui| {
         // Adding a link by hand, and the whole list.
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Back to library").clicked() {
                 app.downloads.open = false;
+            }
+            if crate::library::settings_toggle(app, ui, SETTINGS, app.downloads.show_settings) {
+                app.toggle_sidebar();
             }
             ui.separator();
             let field = ui.add(egui::TextEdit::singleline(&mut app.downloads.add_url).hint_text("Paste an archive download link").desired_width(360.0));
@@ -817,6 +942,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                     Ok(id) => {
                         app.downloads.add_url.clear();
                         app.downloads.selected = Some(id);
+                        app.downloads.picked.clear();
                     }
                     Err(e) => app.status = Some(format!("Could not add the download: {e:#}")),
                 }
@@ -903,19 +1029,43 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
             ui.weak("No downloads yet.");
             return;
         }
+        let keys: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        let typing = ui.memory(|m| m.focused().is_some());
+        if !typing
+            && !app.tools.open
+            && !app.tools.settings_open
+            && app.downloads.deleting.is_none()
+        {
+            let (all, escape) = ui.input(|i| {
+                (
+                    i.modifiers.command && i.key_pressed(egui::Key::A),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            if all {
+                app.downloads.picked = keys.iter().copied().collect();
+            }
+            if escape {
+                app.downloads.picked.clear();
+            }
+        }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for r in &rows {
+            for (at_row, r) in rows.iter().enumerate() {
                 let l = live.get(&r.id).copied();
                 let (done, total) = l.map_or((r.done, r.total), |l| (l.done, l.total));
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
-                let selected = app.downloads.selected == Some(r.id);
+                // With none picked, the one whose details show is marked more faintly.
+                let picked = app.downloads.picked.contains(&r.id);
+                let shown = app.downloads.picked.is_empty() && app.downloads.selected == Some(r.id);
                 let text = ui.visuals().text_color();
                 let sel_fill = ui.visuals().selection.bg_fill.gamma_multiply(0.6);
                 let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill;
                 let track = ui.visuals().extreme_bg_color;
                 let p = ui.painter();
-                if selected {
+                if picked {
                     p.rect_filled(rect, 3.0, sel_fill);
+                } else if shown {
+                    p.rect_filled(rect, 3.0, sel_fill.gamma_multiply(0.5));
                 } else if resp.hovered() {
                     p.rect_filled(rect, 3.0, hover_fill);
                 }
@@ -986,6 +1136,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                 if resp.double_clicked() && r.state == "done" {
                     open = Some(r.dest.clone());
                 }
+                crate::widgets::pick_rows(ui, &resp, &mut app.downloads.picked, &mut app.downloads.anchor, &keys, at_row);
                 if resp.clicked() || resp.secondary_clicked() {
                     app.downloads.selected = Some(r.id);
                 }
@@ -995,19 +1146,23 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                     _ => resp,
                 };
                 resp.context_menu(|ui| {
-                    act_buttons(ui, r, &mut act);
-                    ui.separator();
-                    if r.state == "done" && ui.button("Read").clicked() {
-                        open = Some(r.dest.clone());
-                        ui.close();
-                    }
-                    if !r.gallery_url.is_empty() && ui.button("Open the gallery page").clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(&r.gallery_url));
-                        ui.close();
-                    }
-                    if ui.button("Copy the download link").clicked() {
-                        ui.ctx().copy_text(r.url.clone());
-                        ui.close();
+                    let these: Vec<&Row> = rows.iter().filter(|x| app.downloads.picked.contains(&x.id)).collect();
+                    act_buttons(ui, &these, &mut act);
+                    // The rest is for one.
+                    if these.len() == 1 {
+                        ui.separator();
+                        if r.state == "done" && ui.button("Read").clicked() {
+                            open = Some(r.dest.clone());
+                            ui.close();
+                        }
+                        if !r.gallery_url.is_empty() && ui.button("Open the gallery page").clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(&r.gallery_url));
+                            ui.close();
+                        }
+                        if ui.button("Copy the download link").clicked() {
+                            ui.ctx().copy_text(r.url.clone());
+                            ui.close();
+                        }
                     }
                     if act.is_some() {
                         ui.close();
@@ -1028,17 +1183,49 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     }
-    if let (Some((id, what)), Some(m)) = (act, &app.downloads.manager) {
-        let _ = match what {
-            Act::Pause => m.pause(&app.conn, id),
-            Act::Resume => m.resume(&app.conn, id),
-            Act::Remove => m.remove(&app.conn, id),
-        };
-        app.downloads.rows = None;
+    // What was fetched is deleted only after asking.
+    if let Some((ids, Act::Remove)) = &act {
+        let any = rows.iter().any(|r| {
+            ids.contains(&r.id)
+                && match r.state.as_str() {
+                    "done" => false,
+                    "queued" | "paused" => r.done > 0,
+                    _ => true,
+                }
+        });
+        if any {
+            app.downloads.deleting = Some(ids.clone());
+            act = None;
+        }
+    }
+    if let Some(ids) = delete_window(app, &ctx, &rows) {
+        act = Some((ids, Act::Remove));
+    }
+    if let Some((ids, what)) = act {
+        app.act_on_downloads(&ctx, ids, what);
     }
     if !live.is_empty() || rows.iter().any(|r| r.state == "queued") {
         ctx.request_repaint_after(Duration::from_millis(500));
     }
+}
+
+/// Several picked: how many, and what can be done with them.
+fn picked_details(ui: &mut egui::Ui, picked: &[&Row], act: &mut Option<(Vec<i64>, Act)>) {
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(format!("{} downloads picked", picked.len()))
+            .strong()
+            .size(15.0),
+    )
+    .on_hover_text(
+        "Ctrl+click adds or drops one, Shift+click picks a range, Ctrl+A picks all, Esc clears",
+    );
+    let total: u64 = picked.iter().map(|r| r.total.max(r.done)).sum();
+    if total > 0 {
+        ui.weak(size(total));
+    }
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| act_buttons(ui, picked, act));
 }
 
 /// The selected download: what it is, the gallery page and tags the browser sent, where it goes.
@@ -1047,7 +1234,7 @@ fn details(
     ui: &mut egui::Ui,
     r: &Row,
     l: Option<download::Live>,
-    act: &mut Option<(i64, Act)>,
+    act: &mut Option<(Vec<i64>, Act)>,
 ) {
     let ctx = ui.ctx().clone();
     ui.add_space(4.0);
@@ -1108,7 +1295,7 @@ fn details(
     }
     // A finished one's only button is with those for its file, below.
     if r.state != "done" {
-        ui.horizontal(|ui| act_buttons(ui, r, act));
+        ui.horizontal(|ui| act_buttons(ui, &[r], act));
     }
     ui.add_space(6.0);
 
@@ -1183,7 +1370,7 @@ fn details(
     });
     if r.state == "done" {
         ui.add_space(6.0);
-        ui.horizontal(|ui| act_buttons(ui, r, act));
+        ui.horizontal(|ui| act_buttons(ui, &[r], act));
     }
     ui.horizontal(|ui| {
         if ui
@@ -1332,7 +1519,6 @@ fn details(
     }
 }
 
-/// Download settings, along the bottom of the details side.
 /// Where today's image limit stands, as PandEH counts it: the estimate against the
 /// limit and the cap, then what it is made of (pictures PandEH downloaded since My
 /// Home was read, and what My Home said, when). Read a few times a second at most.
@@ -1408,14 +1594,8 @@ fn quota_lines(app: &App, ui: &egui::Ui, pct: u8) -> Vec<String> {
     lines
 }
 
-fn settings(app: &mut App, ui: &mut egui::Ui) {
-    ui.add_space(4.0);
-    egui::CollapsingHeader::new("Download settings")
-        .id_salt("download_settings")
-        .default_open(true)
-        .show(ui, |ui| settings_body(app, ui, false));
-    ui.add_space(2.0);
-}
+/// The settings beside the downloads, and the button that shows them.
+const SETTINGS: &str = "Download settings";
 
 /// Where downloads go, here and in the setup wizard: the choices, each with its hover text.
 pub(crate) const AUTOMATIC: (&str, &str) = (
@@ -1445,7 +1625,7 @@ pub(crate) fn settings_body(app: &mut App, ui: &mut egui::Ui, warn_outside: bool
     let library = app.library_download_dir();
     let d = &mut app.downloads;
     let mut follow = d.follow;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Save to");
         ui.radio_value(&mut follow, true, AUTOMATIC.0)
             .on_hover_text(AUTOMATIC.1);
@@ -1487,7 +1667,7 @@ pub(crate) fn settings_body(app: &mut App, ui: &mut egui::Ui, warn_outside: bool
             ui.colored_label(WARN, OUTSIDE);
         }
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("At most");
         changed |= ui
             .add(egui::DragValue::new(&mut d.at_once).range(1..=download::MAX_AT_ONCE))
@@ -1514,7 +1694,7 @@ pub(crate) fn settings_body(app: &mut App, ui: &mut egui::Ui, warn_outside: bool
         )
         .wrap(),
     );
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         changed |= ui
             .checkbox(&mut d.clear_after, "Clear finished downloads after")
             .on_hover_text("Finished downloads linked to their gallery (or with no gallery page) leave the list this many days after they finished, as Clear finished does. The files stay.")
@@ -1523,13 +1703,12 @@ pub(crate) fn settings_body(app: &mut App, ui: &mut egui::Ui, warn_outside: bool
         ui.label(if d.clear_days == 1 { "day" } else { "days" });
     });
     // Torrents sent from the browser, handed to the user's own torrent client.
-    ui.add_space(4.0);
-    ui.separator();
-    ui.strong("Torrents").on_hover_text(
+    let tip =
         "\"Send to PandEH\" beside a torrent on E-Hentai, ExHentai or Koakuma hands it to your own torrent client, which downloads it. \
-         PandEH links the download to its gallery page once a scan finds it complete. It keeps no tracker address: a personalized torrent's carries your tracker key.",
-    );
-    ui.horizontal(|ui| {
+         PandEH links the download to its gallery page once a scan finds it complete. It keeps no tracker address: a personalized torrent's carries your tracker key.";
+    crate::library::settings_part(ui, "Torrents", tip, |ui| {
+        let d = &mut app.downloads;
+        ui.horizontal_wrapped(|ui| {
         ui.label("Watched folder");
         if ui.small_button("Choose").on_hover_text("A folder your torrent client adds new .torrent files from (its \"watched\" or \"automatically add torrents from\" folder)").clicked() {
             if let Some(p) = crate::dialogs::pick_folder() {
@@ -1542,31 +1721,31 @@ pub(crate) fn settings_body(app: &mut App, ui: &mut egui::Ui, warn_outside: bool
             changed = true;
         }
     });
-    changed |= ui
-        .add(
-            egui::TextEdit::singleline(&mut d.torrent_watch)
-                .hint_text("none")
-                .desired_width(f32::INFINITY),
-        )
-        .changed();
-    changed |= ui
+        changed |= ui
+            .add(
+                egui::TextEdit::singleline(&mut d.torrent_watch)
+                    .hint_text("none")
+                    .desired_width(f32::INFINITY),
+            )
+            .changed();
+        changed |= ui
         .checkbox(&mut d.torrent_feed, "RSS feed for your torrent client")
         .on_hover_text("Your client subscribes to the address below and downloads each torrent sent. Served by the browser companion (127.0.0.1 only), so it needs the companion on.")
         .changed();
-    let feed_url = format!(
-        "http://127.0.0.1:{}/torrents.rss?key={}",
-        app.companion.port, app.companion.key
-    );
-    let d = &mut app.downloads;
-    if d.torrent_feed {
-        ui.horizontal(|ui| {
+        let feed_url = format!(
+            "http://127.0.0.1:{}/torrents.rss?key={}",
+            app.companion.port, app.companion.key
+        );
+        let d = &mut app.downloads;
+        if d.torrent_feed {
+            ui.horizontal(|ui| {
             ui.add(egui::Label::new(egui::RichText::new(&feed_url).monospace().small()).truncate());
             if ui.small_button("Copy").on_hover_text("The feed's address, with the companion's key in it: give it to your torrent client only").clicked() {
                 ui.ctx().copy_text(feed_url.clone());
             }
         });
-    }
-    ui.add(
+        }
+        ui.add(
         egui::Label::new(
             egui::RichText::new(
                 "Set your client to save these downloads into a library or inbox folder (the download folder above is one), so a scan finds them. \
@@ -1577,25 +1756,23 @@ pub(crate) fn settings_body(app: &mut App, ui: &mut egui::Ui, warn_outside: bool
         )
         .wrap(),
     );
+    });
     // Newer versions, by themselves.
-    ui.add_space(4.0);
-    ui.separator();
-    ui.strong("Newer versions");
-    crate::newer_ui::settings(app, ui);
-    let d = &mut app.downloads;
+    crate::library::settings_part(ui, "Newer versions", "", |ui| {
+        crate::newer_ui::settings(app, ui)
+    });
     // Image by image (Download images with PandEH): one at a time, paced, capped.
-    ui.add_space(4.0);
-    ui.separator();
-    ui.strong("Image by image").on_hover_text(
+    let tip =
         "Galleries sent with \"Download images with PandEH\": one picture at a time, one such download at a time \
-         (archive downloads are not held up). Each picture counts against your E-Hentai image limit.",
-    );
-    ui.horizontal(|ui| {
+         (archive downloads are not held up). Each picture counts against your E-Hentai image limit.";
+    crate::library::settings_part(ui, "Image by image", tip, |ui| {
+        let d = &mut app.downloads;
+        ui.horizontal_wrapped(|ui| {
         ui.label("One page every");
         changed |= ui.add(egui::DragValue::new(&mut d.image_gap_secs).range(download::IMAGE_GAP_MIN..=60)).changed();
         ui.label("seconds").on_hover_text(format!("At least {} seconds: scraping a gallery is meant to be slow, and faster led to temporary bans", download::IMAGE_GAP_MIN));
     });
-    ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
         ui.label("Stop at");
         changed |= ui.add(egui::DragValue::new(&mut d.image_ceiling_pct).range(10..=download::IMAGE_CEILING_MAX)).changed();
         ui.label("% of the image limit").on_hover_text(format!(
@@ -1603,7 +1780,7 @@ pub(crate) fn settings_body(app: &mut App, ui: &mut egui::Ui, warn_outside: bool
             download::IMAGE_CEILING_MAX
         ));
     });
-    changed |= ui
+        changed |= ui
         .checkbox(&mut d.image_originals, "Original files")
         .on_hover_text(
             "Where the site shows a resized picture, get the page's original file (Download original) instead, as the uploader made it.\n\
@@ -1613,11 +1790,12 @@ pub(crate) fn settings_body(app: &mut App, ui: &mut egui::Ui, warn_outside: bool
              download stops and says so rather than spending any. Archive Download is the cheaper way to get originals.",
         )
         .changed();
-    let pct = app.downloads.image_ceiling_pct;
-    // Small, as the other notes in these settings.
-    for line in quota_lines(app, ui, pct) {
-        ui.add(egui::Label::new(egui::RichText::new(line).weak().small()).wrap());
-    }
+        let pct = app.downloads.image_ceiling_pct;
+        // Small, as the other notes in these settings.
+        for line in quota_lines(app, ui, pct) {
+            ui.add(egui::Label::new(egui::RichText::new(line).weak().small()).wrap());
+        }
+    });
     let d = &mut app.downloads;
     if changed {
         d.image_gap_secs = d.image_gap_secs.max(download::IMAGE_GAP_MIN);
