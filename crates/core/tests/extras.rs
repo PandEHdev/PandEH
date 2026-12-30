@@ -530,7 +530,9 @@ fn library_export_import_and_backup_rotation() {
     let dir = tmp.path().join("backups");
     assert!(export::backup_if_due(&conn, &dir, 7, 2).unwrap().is_some());
     assert!(export::backup_if_due(&conn, &dir, 7, 2).unwrap().is_none());
-    for old in [1, 2, 3] {
+    // Ten, nine and eight days old, and a file of the user's own with a name much like it.
+    let day = query::today();
+    for old in [day - 10, day - 9, day - 8, 2026] {
         fs::write(dir.join(format!("library-{old}.json")), "{}").unwrap();
     }
     fs::remove_file(dir.join(format!("library-{}.json", query::today()))).unwrap();
@@ -542,11 +544,30 @@ fn library_export_import_and_backup_rotation() {
         .collect();
     left.sort();
     let mut expect = [
-        "library-3.json".to_string(),
-        format!("library-{}.json", query::today()),
+        "library-2026.json".to_string(),
+        format!("library-{}.json", day - 8),
+        format!("library-{day}.json"),
     ];
     expect.sort();
     assert_eq!(left, expect);
+
+    // In a folder of the user's; in the data folder when that one can't be written.
+    let (own, standard) = (tmp.path().join("own"), tmp.path().join("standard"));
+    let (said, trouble) = export::back_up(&conn, Some(&own), &standard, 7, 2);
+    assert!(said.unwrap().starts_with("Backup saved") && !trouble);
+    assert!(own.join(format!("library-{day}.json")).exists() && !standard.exists());
+    assert_eq!(
+        export::back_up(&conn, Some(&own), &standard, 7, 2),
+        (None, false)
+    );
+    let away = tmp.path().join("a file");
+    fs::write(&away, "").unwrap();
+    let (said, trouble) = export::back_up(&conn, Some(&away.join("x")), &standard, 7, 2);
+    assert!(said.unwrap().contains("Saved instead") && trouble);
+    assert!(standard.join(format!("library-{day}.json")).exists());
+    // Not said again at every start while there is a recent one.
+    let (said, trouble) = export::back_up(&conn, Some(&away.join("x")), &standard, 7, 2);
+    assert!(said.unwrap().contains("recent one") && !trouble);
 }
 
 #[test]
@@ -929,6 +950,31 @@ fn duplicates_exact_and_ignored_and_stats() {
         g.score > near_score && g.reasons.contains(&"a name ending in (n)".to_string()),
         "{g:?}"
     );
+    // One of them tagged "already uploaded" on the site: ranked higher, also when the tag came
+    // after the group was kept, and counted once.
+    dupes::save(&conn, &twice, None, 0).unwrap();
+    let near = |groups: Vec<dupes::Group>| groups.into_iter().find(|g| !g.exact).unwrap();
+    assert_eq!(near(dupes::saved(&conn).unwrap()), *g);
+    conn.execute_batch(&format!(
+        "INSERT INTO tags(id, namespace, name) VALUES (9001, 'other', 'already uploaded');
+         INSERT INTO gallery_tags(gallery_id, tag_id) VALUES ({other}, 9001);"
+    ))
+    .unwrap();
+    assert!(dupes::already_uploaded(&conn, other).unwrap());
+    assert!(!dupes::already_uploaded(&conn, a).unwrap());
+    let mut groups = dupes::saved(&conn).unwrap();
+    let said = near(groups.clone());
+    assert!(
+        said.score > g.score && said.reasons.last().unwrap().contains("already uploaded"),
+        "{said:?}"
+    );
+    dupes::rank_reposts(&conn, &mut groups).unwrap();
+    assert_eq!(near(groups), said);
+    // Grouped as a translation: the tag isn't about that.
+    let mut apart = vec![g.clone()];
+    apart[0].reasons.push("another language".to_string());
+    dupes::rank_reposts(&conn, &mut apart).unwrap();
+    assert_eq!(apart[0].score, g.score);
     dupes::ignore(&conn, &[a, other]).unwrap();
     assert_eq!(dupes::find(&conn, 6).unwrap().len(), 1);
 
@@ -1895,6 +1941,28 @@ fn preferred_copies_and_grouping_across_languages_and_editions_only_when_asked()
     });
     assert_eq!(dupes::preferred(&same, &p), None);
     assert_eq!(dupes::Prefer::parse(&p.to_setting()), p);
+    // One the site tagged "already uploaded", though with more pages: kept until that rule is
+    // on, which comes after the others.
+    same[1].already_uploaded = true;
+    same[1].pages += 1;
+    assert_eq!(
+        dupes::preferred(&same, &p),
+        Some((99, "most pages".to_string()))
+    );
+    let first = dupes::Prefer {
+        first_upload: true,
+        ..p
+    };
+    assert_eq!(
+        dupes::preferred(&same, &first),
+        Some((en, "not already uploaded".to_string()))
+    );
+    same[1].editions = vec!["decensored"];
+    assert_eq!(
+        dupes::preferred(&same, &first),
+        Some((99, "uncensored".to_string()))
+    );
+    assert_eq!(dupes::Prefer::parse(&first.to_setting()), first);
 }
 
 #[test]
@@ -2049,4 +2117,68 @@ fn packing_waits_for_the_drive() {
     let why = pack::unpack_steadily(&lib, &rel, &control).unwrap_err();
     assert!(pack::is_stop(&why), "{why:#}");
     assert!(away.join(&rel).is_file() && !lib.exists());
+}
+
+#[test]
+fn the_undo_key_takes_back_what_was_done_by_hand_and_the_group_with_it() {
+    let (_tmp, mut conn, lib) = setup();
+    for (name, seed) in [("A", 10), ("B", 20), ("C", 30)] {
+        make_gallery(&lib.join(name), 3, seed);
+    }
+    run(&mut conn);
+    let [a, b, c] = ["A", "B", "C"].map(|n| id_of(&conn, n));
+    assert_eq!(history::last_by_hand(&conn).unwrap(), None);
+    let group = |ids: &[i64]| dupes::Group {
+        ids: ids.to_vec(),
+        exact: true,
+        score: 0.9,
+        reasons: vec!["same cover".into(), "same pages".into()],
+    };
+    let ids = |conn: &Connection| -> Vec<Vec<i64>> {
+        let groups = dupes::saved(conn).unwrap();
+        groups.into_iter().map(|g| g.ids).collect()
+    };
+    dupes::save(&conn, &[group(&[a, b])], None, 5).unwrap();
+
+    // Not duplicates: the group goes, and undoing it brings it back as it was.
+    dupes::not_duplicates(&conn, &[a, b]).unwrap();
+    assert!(ids(&conn).is_empty());
+    let last = history::last_by_hand(&conn).unwrap().unwrap();
+    assert!(last.summary.starts_with("Not duplicates"));
+    assert_eq!((last.galleries, last.files), (2, false));
+
+    // What PandEH does by itself afterwards isn't what the key takes back.
+    history::by_itself(&conn, |cn| {
+        history::change(cn, "rating", "By itself", &[c], |_| Ok(()))
+    })
+    .unwrap();
+    let done = versions::carry_over(&conn, b, c).unwrap();
+    let came = format!("{}: B / C", history::CARRIED_BY_DOWNLOAD);
+    let download = history::record_carry(&conn, b, c, &done, false, &came).unwrap();
+    assert_eq!(history::last_by_hand(&conn).unwrap(), Some(last.clone()));
+    // Both are still ordinary entries of the list.
+    history::undo(&mut conn, download).unwrap();
+
+    history::undo(&mut conn, last.id).unwrap();
+    assert_eq!(dupes::saved(&conn).unwrap(), [group(&[a, b])]);
+    assert!(history::ignored_pairs(&conn).unwrap().is_empty());
+    assert_eq!(history::last_by_hand(&conn).unwrap(), None);
+
+    // Found again by a search in the meantime: not listed twice.
+    dupes::not_duplicates(&conn, &[a, b]).unwrap();
+    let last = history::last_by_hand(&conn).unwrap().unwrap();
+    dupes::save(&conn, &[group(&[a, b, c])], None, 6).unwrap();
+    history::undo(&mut conn, last.id).unwrap();
+    assert_eq!(ids(&conn), [vec![a, b, c]]);
+
+    // One that moved files says so.
+    history::record_files(
+        &conn,
+        "Moved",
+        &[a],
+        history::capture(&conn, &[a]).unwrap(),
+        serde_json::json!({ "move": [] }),
+    )
+    .unwrap();
+    assert!(history::last_by_hand(&conn).unwrap().unwrap().files);
 }

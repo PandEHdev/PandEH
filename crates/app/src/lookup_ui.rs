@@ -109,6 +109,8 @@ pub struct LookupUi {
     pub follow_reader: bool,
     /// Load the shown candidate's cover without asking (one image from the site's image server).
     pub auto_covers: bool,
+    /// The settings on the left of the Lookup view.
+    pub show_settings: bool,
     /// Check linked galleries for newer versions in the background, and when next.
     pub update_check: bool,
     next_check: Option<Instant>,
@@ -117,6 +119,10 @@ pub struct LookupUi {
     pub comments: bool,
     next_comments: Option<Instant>,
     paused_by_hand: bool,
+    /// The run is one PandEH started by itself, and nobody asked for anything since.
+    by_itself: Arc<AtomicBool>,
+    /// What there is to read in the background while no run does it, looked at now and then.
+    held: Option<(Instant, Option<(&'static str, Held)>)>,
     /// The waiting galleries are about to be put in order (`tidy_later`).
     tidying: Arc<AtomicBool>,
     /// Galleries the comment pass has left, counted now and then for the setting's label.
@@ -188,11 +194,14 @@ impl Default for LookupUi {
             entries: None,
             follow_reader: false,
             auto_covers: false,
+            show_settings: false,
             update_check: false,
             next_check: None,
             comments: false,
             next_comments: None,
             paused_by_hand: false,
+            by_itself: Default::default(),
+            held: None,
             tidying: Default::default(),
             comments_left: None,
             notes: false,
@@ -329,6 +338,7 @@ impl App {
     pub fn load_lookup(&mut self) {
         let get = |k: &str| pandeh_core::db::get_setting(&self.conn, k);
         self.lookup.enabled = get("lookup_enabled").is_some_and(|s| s == "1");
+        self.lookup.show_settings = get("lookup_sidebar").is_some_and(|s| s == "1");
         self.lookup.auto_covers = get("lookup_auto_covers").is_some_and(|s| s == "1");
         self.lookup.follow_reader = get("lookup_follow_reader").is_some_and(|s| s == "1");
         self.lookup.update_check = get("lookup_update_check").is_some_and(|s| s == "1");
@@ -659,8 +669,21 @@ impl App {
         );
     }
 
-    /// Start working through the queues in the background.
+    /// Start working through the queues, as asked.
     pub(crate) fn start_lookup(&mut self, ctx: &egui::Context) {
+        self.lookup.by_itself.store(false, Ordering::Relaxed);
+        self.run_lookup(ctx);
+    }
+
+    /// The same without being asked to: the status bar leaves it to its Background state.
+    fn start_lookup_by_itself(&mut self, ctx: &egui::Context) {
+        if !self.lookup.running.load(Ordering::Relaxed) {
+            self.lookup.by_itself.store(true, Ordering::Relaxed);
+            self.run_lookup(ctx);
+        }
+    }
+
+    fn run_lookup(&mut self, ctx: &egui::Context) {
         let sites = self.runnable_sites();
         let tidy = self.tidy();
         let readers = self.reading_sites();
@@ -678,6 +701,7 @@ impl App {
         // Remembered so the next launch can carry on, if the program closes while it runs.
         self.save_setting("lookup_was_running", "1".into());
         let settings = self.lookup.settings.clone();
+        let by_itself = self.lookup.by_itself.clone();
         let (db_path, running, tx, ctx) = (
             self.db_path.clone(),
             self.lookup.running.clone(),
@@ -687,7 +711,7 @@ impl App {
         std::thread::Builder::new()
             .name("lookup".into())
             .spawn(move || {
-                let _running = pandeh_core::log::begin("lookup", "Online lookup");
+                let activity = pandeh_core::log::begin("lookup", "Online lookup");
                 let began = std::time::Instant::now();
                 // Galleries waiting at the start: a run that only read comments or checked for
                 // updates in the background is not "the queue finished".
@@ -730,6 +754,8 @@ impl App {
                 // The end worth a flash: the queue worked through (a minute or more), today's
                 // limit reached, or a failure. Not a pause by hand; a stop has flashed already.
                 let mut ping: Option<(&'static str, bool)> = None;
+                // Nobody waits to hear that reading in the background is done, only that it can't.
+                let mut news = !by_itself.load(Ordering::Relaxed) && !activity.is_background();
                 let msg = match outcome {
                     Ok(ends) => {
                         let mut parts: Vec<String> = Vec::new();
@@ -760,16 +786,22 @@ impl App {
                             if halts.is_empty() {
                                 ping = Some(("Online lookup paused for today", false));
                             }
+                            news = true;
                             format!("Online lookup: {}", parts.join(" "))
                         }
                     }
                     Err(e) => {
+                        news = true;
                         ping = Some(("Online lookup failed", true));
                         format!("Online lookup failed: {e:#}")
                     }
                 };
                 pandeh_core::log::info("lookup", msg.clone());
-                let _ = tx.send(Event::Message(msg.clone()));
+                if news {
+                    let _ = tx.send(Event::Message(msg.clone()));
+                    let msg = msg.clone();
+                    let _ = tx.send(Event::JobDone(Box::new(move |app, _| app.activity.say(msg))));
+                }
                 let _ = tx.send(Event::DataChanged);
                 if let Some((title, critical)) = ping {
                     let body = msg.strip_prefix("Online lookup: ").unwrap_or(&msg).to_string();
@@ -1131,96 +1163,14 @@ pub fn tab(app: &mut App, ui: &mut egui::Ui) {
         .map(|s| s.0.clone())
         .unwrap_or_default();
     let running = app.lookup.running.load(Ordering::Relaxed);
-    let mut sites_changed = false;
-    let mut move_up: Option<usize> = None;
-    egui::Grid::new("lookup_sites")
-        .num_columns(4)
-        .spacing([10.0, 4.0])
-        .show(ui, |ui| {
-            let n = app.lookup.sites.len();
-            for i in 0..n {
-                let status = statuses.get(i).cloned().unwrap_or_default();
-                let p = app.lookup.sites[i].provider;
-                let signed_in = app.signed_in(p.site());
-                let entry = &mut app.lookup.sites[i];
-                ui.horizontal(|ui| {
-                    ui.label(format!("{}.", i + 1));
-                    sites_changed |= ui.checkbox(&mut entry.enabled, p.name()).changed();
-                });
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(i > 0, egui::Button::new("⬆").small())
-                        .on_hover_text("Try this site earlier")
-                        .clicked()
-                    {
-                        move_up = Some(i);
-                    }
-                    if ui
-                        .add_enabled(i + 1 < n, egui::Button::new("⬇").small())
-                        .on_hover_text("Try this site later")
-                        .clicked()
-                    {
-                        move_up = Some(i + 1);
-                    }
-                });
-                let waiting = status.pending + status.identified;
-                ui.label(format!(
-                    "{waiting} waiting · {} matched · {} to review · {} not found · {} failed",
-                    status.done, status.review, status.none, status.failed
-                ));
-                if entry.enabled && p.needs_sign_in() && !signed_in {
-                    ui.colored_label(
-                        WARN,
-                        "Needs your sign-in (Sign-in, below): skipped until then",
-                    );
-                } else {
-                    ui.label("");
-                }
-                ui.end_row();
-            }
-        });
-    if let Some(i) = move_up {
-        app.lookup.sites.swap(i - 1, i);
-        sites_changed = true;
-    }
-    if sites_changed {
-        app.save_lookup_sites();
-        app.lookup.status = None;
-        // The galleries waiting follow the new order (while the lookup runs, from its next start).
-        if !running {
-            let tidy = app.tidy();
-            app.tidy_later(tidy);
-        }
-    }
-    // A signed-in ExHentai stands in for E-Hentai; offer it the galleries E-Hentai did not find.
-    for (covered, by) in app.stand_ins() {
-        let covered_name = pandeh_lookup::provider(covered).map_or(covered, |p| p.name());
-        ui.weak(format!(
-            "{} is searched instead of {covered_name}: it shows all of {covered_name}'s galleries and the ones {covered_name} hides, so nothing has to be searched twice.",
-            by.name()
-        ));
-        let missed = pandeh_lookup::not_found_elsewhere(&app.conn, covered, by.site())
-            .map(|v| v.len())
-            .unwrap_or(0);
-        if missed > 0
-            && ui
-                .button(format!(
-                    "Search {} for the {missed} {covered_name} did not find",
-                    by.name()
-                ))
-                .on_hover_text(MISSED_TIP)
-                .clicked()
-        {
-            app.search_missed(ui.ctx(), covered, by, missed, true);
-        }
-    }
+    sites_settings(app, ui, &statuses, false);
 
     let waiting: i64 = statuses.iter().map(|s| s.pending + s.identified).sum();
     let runnable = app.runnable_sites();
     ui.horizontal_wrapped(|ui| {
         if running {
             crate::widgets::spinner(ui);
-            ui.strong(format!("Working · {waiting} waiting"));
+            ui.strong(at_work(waiting));
         }
         let used: Vec<String> = requests_today(app, &statuses);
         ui.weak(used.join(" · "));
@@ -1287,8 +1237,8 @@ pub fn tab(app: &mut App, ui: &mut egui::Ui) {
             if ui.button("Pause").clicked() {
                 app.stop_lookup();
             }
-        } else if ui.add_enabled(waiting > 0 && !runnable.is_empty() && !any_halted, egui::Button::new("Start")).clicked() {
-            app.start_lookup(&ctx);
+        } else {
+            start_button(app, ui, waiting, !runnable.is_empty() && !any_halted);
         }
         if ui.button("Clear finished").on_hover_text(CLEAR_TIP).clicked() {
             let _ = pandeh_lookup::clear_finished(&app.conn);
@@ -1330,45 +1280,11 @@ pub fn tab(app: &mut App, ui: &mut egui::Ui) {
     comments_setting(app, ui);
     notes_setting(app, ui);
     chapters_setting(app, ui);
-    ui.collapsing("Pace", |ui| {
-        for pace in pace_groups(&app.lookup.sites) {
-            let names: Vec<&str> = app.lookup.sites.iter().filter(|e| e.provider.pace_key() == pace).map(|e| e.provider.name()).collect();
-            ui.strong(names.join(" and "));
-            let mut changed = false;
-            let mut s = app.pace(pace);
-            let (mut search, mut api) = (s.search_interval_ms as f64 / 1000.0, s.api_interval_ms as f64 / 1000.0);
-            ui.horizontal(|ui| {
-                ui.label("One search every");
-                changed |= ui.add(egui::DragValue::new(&mut search).range(pandeh_lookup::MIN_SEARCH_INTERVAL_MS as f64 / 1000.0..=600.0).speed(0.1)).changed();
-                ui.label("s · one metadata request (25 galleries, only when the results page lacks the tags) every");
-                changed |= ui.add(egui::DragValue::new(&mut api).range(pandeh_lookup::MIN_API_INTERVAL_MS as f64 / 1000.0..=600.0).speed(0.1)).changed();
-                ui.label("s ·");
-                changed |= ui
-                    .checkbox(&mut s.cap_on, "at most")
-                    .on_hover_text("A daily request limit. Off unless chosen: no daily quota has been seen on E-Hentai, only bans for asking too fast, which the pace above prevents.")
-                    .changed();
-                changed |= ui.add_enabled(s.cap_on, egui::DragValue::new(&mut s.daily_cap).range(1..=pandeh_lookup::MAX_DAILY_CAP)).changed();
-                ui.label("requests a day");
-            });
-            if changed {
-                s.search_interval_ms = (search * 1000.0) as i64;
-                s.api_interval_ms = (api * 1000.0) as i64;
-                app.lookup.settings.insert(pace, s);
-                app.save_lookup_settings(pace);
-            }
-            ui.add_space(4.0);
-        }
-        ui.horizontal(|ui| {
-            crate::help::link(app, ui, "lookup");
-        });
-    });
+    egui::CollapsingHeader::new("Pace")
+        .open(crate::find::unfold(ui, "Pace"))
+        .show(ui, |ui| pace_settings(app, ui, false));
     // Open until there is a sign-in to speak of.
-    let none_yet = app
-        .lookup
-        .sites
-        .clone()
-        .iter()
-        .all(|e| !app.signed_in(e.provider.site()));
+    let none_yet = no_sign_in(app);
     egui::CollapsingHeader::new("Sign-in")
         .default_open(none_yet)
         .show(ui, |ui| sign_in(app, ui));
@@ -1388,6 +1304,208 @@ pub fn tab(app: &mut App, ui: &mut egui::Ui) {
             app.tools.open = false;
         }
     });
+}
+
+/// The sites in the order they are asked, each on or off. `side`: in the Lookup view's
+/// sidebar, where the shelves and the toolbar already have the counts and what was missed.
+fn sites_settings(app: &mut App, ui: &mut egui::Ui, statuses: &[QueueStatus], side: bool) {
+    let mut sites_changed = false;
+    let mut move_up: Option<usize> = None;
+    egui::Grid::new("lookup_sites")
+        .num_columns(4)
+        .spacing([10.0, 4.0])
+        .show(ui, |ui| {
+            let n = app.lookup.sites.len();
+            for i in 0..n {
+                let status = statuses.get(i).cloned().unwrap_or_default();
+                let p = app.lookup.sites[i].provider;
+                let signed_in = app.signed_in(p.site());
+                let entry = &mut app.lookup.sites[i];
+                ui.horizontal(|ui| {
+                    ui.label(format!("{}.", i + 1));
+                    sites_changed |= ui.checkbox(&mut entry.enabled, p.name()).changed();
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(i > 0, egui::Button::new("⬆").small())
+                        .on_hover_text("Try this site earlier")
+                        .clicked()
+                    {
+                        move_up = Some(i);
+                    }
+                    if ui
+                        .add_enabled(i + 1 < n, egui::Button::new("⬇").small())
+                        .on_hover_text("Try this site later")
+                        .clicked()
+                    {
+                        move_up = Some(i + 1);
+                    }
+                });
+                if side {
+                    if entry.enabled && p.needs_sign_in() && !signed_in {
+                        ui.colored_label(WARN, "Needs your sign-in")
+                            .on_hover_text("Skipped until then: Sign-in, below");
+                    }
+                    ui.end_row();
+                    continue;
+                }
+                let waiting = status.pending + status.identified;
+                ui.label(format!(
+                    "{waiting} waiting · {} matched · {} to review · {} not found · {} failed",
+                    status.done, status.review, status.none, status.failed
+                ));
+                if entry.enabled && p.needs_sign_in() && !signed_in {
+                    ui.colored_label(
+                        WARN,
+                        "Needs your sign-in (Sign-in, below): skipped until then",
+                    );
+                } else {
+                    ui.label("");
+                }
+                ui.end_row();
+            }
+        });
+    if let Some(i) = move_up {
+        app.lookup.sites.swap(i - 1, i);
+        sites_changed = true;
+    }
+    if sites_changed {
+        app.save_lookup_sites();
+        app.lookup.status = None;
+        // The galleries waiting follow the new order (while the lookup runs, from its next start).
+        if !app.lookup.running.load(Ordering::Relaxed) {
+            let tidy = app.tidy();
+            app.tidy_later(tidy);
+        }
+    }
+    // A signed-in ExHentai stands in for E-Hentai; offer it the galleries E-Hentai did not find.
+    for (covered, by) in app.stand_ins() {
+        let covered_name = pandeh_lookup::provider(covered).map_or(covered, |p| p.name());
+        ui.weak(format!(
+            "{} is searched instead of {covered_name}: it shows all of {covered_name}'s galleries and the ones {covered_name} hides, so nothing has to be searched twice.",
+            by.name()
+        ));
+        if side {
+            continue;
+        }
+        let missed = pandeh_lookup::not_found_elsewhere(&app.conn, covered, by.site())
+            .map(|v| v.len())
+            .unwrap_or(0);
+        if missed > 0
+            && ui
+                .button(format!(
+                    "Search {} for the {missed} {covered_name} did not find",
+                    by.name()
+                ))
+                .on_hover_text(MISSED_TIP)
+                .clicked()
+        {
+            app.search_missed(ui.ctx(), covered, by, missed, true);
+        }
+    }
+}
+
+/// How often each group of sites is asked, and at most how much a day. `side`: in the Lookup
+/// view's sidebar, a line for each.
+fn pace_settings(app: &mut App, ui: &mut egui::Ui, side: bool) {
+    for pace in pace_groups(&app.lookup.sites) {
+        let names: Vec<&str> = app
+            .lookup
+            .sites
+            .iter()
+            .filter(|e| e.provider.pace_key() == pace)
+            .map(|e| e.provider.name())
+            .collect();
+        ui.strong(names.join(" and "));
+        let mut changed = false;
+        let mut s = app.pace(pace);
+        let (mut search, mut api) = (
+            s.search_interval_ms as f64 / 1000.0,
+            s.api_interval_ms as f64 / 1000.0,
+        );
+        ui.horizontal_wrapped(|ui| {
+                ui.label("One search every");
+                changed |= ui.add(egui::DragValue::new(&mut search).range(pandeh_lookup::MIN_SEARCH_INTERVAL_MS as f64 / 1000.0..=600.0).speed(0.1)).changed();
+                if side {
+                    ui.label("s");
+                    ui.end_row();
+                    ui.set_row_height(ui.spacing().interact_size.y);
+                    ui.label("One metadata request every").on_hover_text("For 25 galleries, only when the results page lacks the tags");
+                } else {
+                    ui.label("s · one metadata request (25 galleries, only when the results page lacks the tags) every");
+                }
+                changed |= ui.add(egui::DragValue::new(&mut api).range(pandeh_lookup::MIN_API_INTERVAL_MS as f64 / 1000.0..=600.0).speed(0.1)).changed();
+                if side {
+                    ui.label("s");
+                    ui.end_row();
+                } else {
+                    ui.label("s ·");
+                }
+                changed |= ui
+                    .checkbox(&mut s.cap_on, if side { "At most" } else { "at most" })
+                    .on_hover_text("A daily request limit. Off unless chosen: no daily quota has been seen on E-Hentai, only bans for asking too fast, which the pace above prevents.")
+                    .changed();
+                changed |= ui.add_enabled(s.cap_on, egui::DragValue::new(&mut s.daily_cap).range(1..=pandeh_lookup::MAX_DAILY_CAP)).changed();
+                ui.label("requests a day");
+            });
+        if changed {
+            s.search_interval_ms = (search * 1000.0) as i64;
+            s.api_interval_ms = (api * 1000.0) as i64;
+            app.lookup.settings.insert(pace, s);
+            app.save_lookup_settings(pace);
+        }
+        ui.add_space(4.0);
+    }
+    ui.horizontal(|ui| {
+        crate::help::link(app, ui, "lookup");
+    });
+}
+
+/// Whether no site has a sign-in yet.
+fn no_sign_in(app: &mut App) -> bool {
+    app.lookup
+        .sites
+        .clone()
+        .iter()
+        .all(|e| !app.signed_in(e.provider.site()))
+}
+
+/// The settings beside the lookup, and the button that shows them.
+const SETTINGS: &str = "Lookup settings";
+
+/// The lookup's settings in the Lookup view: those of Settings → Lookup, in parts.
+fn side_settings(app: &mut App, ui: &mut egui::Ui, statuses: &[QueueStatus]) {
+    use crate::library::{settings_part, settings_part_shut};
+    settings_part(ui, "Sites", "", |ui| {
+        sites_settings(app, ui, statuses, true)
+    });
+    settings_part(ui, "Searching", "", |ui| {
+        languages(app, ui);
+        search_scope(app, ui);
+        resume_after_ban_setting(app, ui);
+    });
+    settings_part(ui, "In the background", "", |ui| {
+        update_check_setting(app, ui);
+        comments_setting(app, ui);
+        notes_setting(app, ui);
+        chapters_setting(app, ui);
+    });
+    settings_part(ui, "Pace", "", |ui| pace_settings(app, ui, true));
+    // Open until there is a sign-in to speak of.
+    let none_yet = no_sign_in(app);
+    let sign_in_part = |ui: &mut egui::Ui| {
+        // How it went is said in the Settings window, which isn't open here: the status bar says it.
+        let before = app.tools.message.take();
+        sign_in(app, ui);
+        if let Some(msg) = std::mem::replace(&mut app.tools.message, before) {
+            app.status = Some(msg);
+        }
+    };
+    if none_yet {
+        settings_part(ui, "Sign-in", "", sign_in_part);
+    } else {
+        settings_part_shut(ui, "Sign-in", "", sign_in_part);
+    }
 }
 
 /// Sign-in, one box per cookie, per group of sister sites (typed once for all
@@ -1487,6 +1605,8 @@ pub(crate) fn sign_in(app: &mut App, ui: &mut egui::Ui) {
         }
 
         let mut spread: Option<Vec<(String, String)>> = None;
+        // Room for the labels in the Lookup view's sidebar.
+        let box_w = (ui.available_width() - 130.0).clamp(120.0, 260.0);
         egui::Grid::new(("sign-in", pace))
             .num_columns(2)
             .spacing([8.0, 4.0])
@@ -1497,7 +1617,7 @@ pub(crate) fn sign_in(app: &mut App, ui: &mut egui::Ui) {
                     ui.add(
                         egui::TextEdit::singleline(text)
                             .password(f.secret)
-                            .desired_width(260.0),
+                            .desired_width(box_w),
                     );
                     ui.end_row();
                     let value = text.trim().to_string();
@@ -2044,7 +2164,7 @@ fn short_stamp(ms: i64) -> String {
 fn entry_note(e: &pandeh_lookup::Entry) -> String {
     match (e.state.as_str(), e.detail.as_str()) {
         ("identified", "chosen") => "reading the chosen match".to_string(),
-        ("identified", "refresh") => "reading again".to_string(),
+        ("identified", "refresh" | "relinked") => "reading again".to_string(),
         ("identified", _) => "found; reading tags".to_string(),
         ("done", _) => e.source_url.clone().unwrap_or_default(),
         (_, d) => d.to_string(),
@@ -2140,6 +2260,12 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
     }
     let statuses = app.lookup_statuses();
     let running = app.lookup.running.load(Ordering::Relaxed);
+    app.view_sidebar_key(&ctx);
+    if app.lookup.show_settings {
+        crate::library::settings_side(ui, "lookup_settings", SETTINGS, 340.0, |ui| {
+            side_settings(app, ui, &statuses)
+        });
+    }
     if app.lookup.editions.open && !app.lookup.stats {
         crate::editions_ui::view(app, ui, |app, ui| {
             toolbar(app, ui, &statuses, running);
@@ -2207,27 +2333,15 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
     let mut row_action: Option<(Vec<i64>, RowAction)> = None;
     let mut reveal = false;
     if !app.org.typing && !app.tools.open && !app.tools.settings_open {
-        let (up, down, enter, none, digit, shift, all, escape) = ui.input(|i| {
-            let digit = (1..=9).find(|d| {
-                let key = [
-                    egui::Key::Num1,
-                    egui::Key::Num2,
-                    egui::Key::Num3,
-                    egui::Key::Num4,
-                    egui::Key::Num5,
-                    egui::Key::Num6,
-                    egui::Key::Num7,
-                    egui::Key::Num8,
-                    egui::Key::Num9,
-                ][*d - 1];
-                i.key_pressed(key)
-            });
+        let (up, down, left, right, enter, link, choice, shift, all, escape) = ui.input(|i| {
             (
                 i.key_pressed(egui::Key::ArrowUp),
                 i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
                 i.key_pressed(egui::Key::Enter),
                 i.key_pressed(egui::Key::N),
-                digit,
+                crate::keys::choice(i),
                 i.modifiers.shift,
                 i.modifiers.command && i.key_pressed(egui::Key::A),
                 i.key_pressed(egui::Key::Escape),
@@ -2262,22 +2376,29 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
             }
             if shelf == Shelf::Review {
                 let r = &reviews[at];
-                if let Some(d) = digit.filter(|d| *d <= r.candidates.len()) {
-                    app.lookup.shown_candidate.insert(r.gallery_id, d - 1);
+                let shown = app.lookup.shown_candidate.get(&r.gallery_id);
+                let shown = shown.copied().unwrap_or(0);
+                // ← → look at the other candidates; a number accepts that one, Q none of them.
+                let look = match (left, right) {
+                    (true, false) => shown.checked_sub(1),
+                    (false, true) => Some(shown + 1),
+                    _ => None,
+                };
+                if let Some(to) = look.filter(|to| *to < r.candidates.len()) {
+                    app.lookup.shown_candidate.insert(r.gallery_id, to);
                 }
                 if enter {
-                    decision = Some((
-                        at,
-                        Decision::Accept(
-                            app.lookup
-                                .shown_candidate
-                                .get(&r.gallery_id)
-                                .copied()
-                                .unwrap_or(0),
-                        ),
-                    ));
+                    decision = Some((at, Decision::Accept(shown)));
                 }
-                if none {
+                // With several picked it isn't plain which one is meant.
+                match choice.filter(|_| app.lookup.picked.len() < 2) {
+                    Some(crate::keys::Choice::Nth(n)) if n <= r.candidates.len() => {
+                        decision = Some((at, Decision::Accept(n - 1)));
+                    }
+                    Some(crate::keys::Choice::None) => decision = Some((at, Decision::Skip)),
+                    _ => {}
+                }
+                if link {
                     app.lookup.none_of_these = Some(r.gallery_id);
                     app.lookup.none_link.clear();
                 }
@@ -2417,7 +2538,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
             return;
         }
         let text = ui.visuals().text_color();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW_H, ids.len(), |ui, range| {
+        egui::ScrollArea::vertical().id_salt("lookup-list").auto_shrink([false, false]).show_rows(ui, ROW_H, ids.len(), |ui, range| {
             for at in range {
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
                 let is_sel = app.lookup.selected == Some(ids[at]) || app.lookup.picked.contains(&ids[at]);
@@ -2759,6 +2880,13 @@ fn shelves(app: &mut App, ui: &mut egui::Ui, statuses: &[QueueStatus]) {
     });
 }
 
+impl LookupUi {
+    /// The run going on is one PandEH started by itself.
+    pub fn by_itself(&self) -> bool {
+        self.by_itself.load(Ordering::Relaxed)
+    }
+}
+
 impl App {
     /// The score at which the lookup accepts a match without asking (E-Hentai's pace settings).
     pub(crate) fn lookup_threshold(&self) -> f64 {
@@ -2778,13 +2906,16 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui, statuses: &[QueueStatus], running: 
         if ui.button("Back to library").clicked() {
             app.lookup.open = false;
         }
+        if crate::library::settings_toggle(app, ui, SETTINGS, app.lookup.show_settings) {
+            app.toggle_sidebar();
+        }
         ui.separator();
         if running {
             if ui.button("Pause").clicked() {
                 app.stop_lookup();
             }
-        } else if ui.add_enabled(waiting > 0 && !runnable.is_empty() && !any_halted, egui::Button::new("Start")).clicked() {
-            app.start_lookup(&ctx);
+        } else {
+            start_button(app, ui, waiting, !runnable.is_empty() && !any_halted);
         }
         if ui
             .add_enabled(waiting > 0, egui::Button::new("Cancel waiting"))
@@ -2826,15 +2957,12 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui, statuses: &[QueueStatus], running: 
             app.save_setting("lookup_auto_covers", (app.lookup.auto_covers as u8).to_string());
         }
         follow_reader_setting(app, ui);
-        if ui.button("Settings").on_hover_text("Sites, pace and sign-in").clicked() {
-            app.open_tool(crate::tools::Tab::Lookup);
-        }
     });
     // Progress and the day's requests.
     ui.horizontal_wrapped(|ui| {
         if running {
             crate::widgets::spinner(ui);
-            ui.strong(format!("Working · {waiting} waiting"));
+            ui.strong(at_work(waiting));
         } else if waiting > 0 {
             ui.weak(format!("Paused · {waiting} waiting"));
         }
@@ -2872,7 +3000,7 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui, statuses: &[QueueStatus], running: 
     if chain.is_empty() {
         ui.colored_label(
             WARN,
-            "No site is enabled, or none is signed in: see Settings.",
+            "No site is enabled, or none is signed in: see Lookup settings.",
         );
     }
     // Stops, once per pace group.
@@ -3156,7 +3284,7 @@ fn review_candidates(
                     ui.horizontal(|ui| {
                         if ui
                             .button(egui::RichText::new("Accept this one").strong())
-                            .on_hover_text("Enter")
+                            .on_hover_text(format!("Enter, or {}", i + 1))
                             .clicked()
                         {
                             *decision = Some((at, Decision::Accept(i)));
@@ -3169,7 +3297,7 @@ fn review_candidates(
         if !shown
             && resp
                 .interact(egui::Sense::click())
-                .on_hover_text(format!("Look at this one ({})", i + 1))
+                .on_hover_text(format!("Look at this one (← →). {} accepts it", i + 1))
                 .clicked()
         {
             app.lookup.shown_candidate.insert(r.gallery_id, i);
@@ -3180,11 +3308,11 @@ fn review_candidates(
     ui.add_space(6.0);
     let open = app.lookup.none_of_these == Some(r.gallery_id);
     ui.horizontal(|ui| {
-        if ui.add(egui::Button::selectable(open, "None of these")).on_hover_text("N: enter the right link, or skip it for now").clicked() {
+        if ui.add(egui::Button::selectable(open, "None of these")).on_hover_text("N: enter the right link. Q: skip it, as Skip does").clicked() {
             app.lookup.none_of_these = if open { None } else { Some(r.gallery_id) };
             app.lookup.none_link.clear();
         }
-        if ui.button("Skip").on_hover_text("Marked internal:skipped to come back to (search internal:skipped); the next site in the list, if any, gets a try").clicked() {
+        if ui.button("Skip").on_hover_text("Q: none of these. Marked internal:skipped to come back to (search internal:skipped); the next site in the list, if any, gets a try").clicked() {
             *decision = Some((at, Decision::Skip));
         }
         if ui.button("Search again").on_hover_text("Asks the site again with the current matching (Re-check only weighs what was found before)").clicked() {
@@ -3336,7 +3464,7 @@ fn entry_details(app: &mut App, ui: &mut egui::Ui, e: &pandeh_lookup::Entry) {
     let what = match (e.state.as_str(), e.detail.as_str()) {
         ("pending", _) => "Waiting to be searched".to_string(),
         ("identified", "chosen") => "Waiting: the match you chose is read next".to_string(),
-        ("identified", "refresh") => "Waiting to be read again".to_string(),
+        ("identified", "refresh" | "relinked") => "Waiting to be read again".to_string(),
         ("identified", _) => "Found; its tags are read next".to_string(),
         ("done", "linked by hand") => "Matched: linked by hand".to_string(),
         ("done", _) => "Matched".to_string(),
@@ -3872,7 +4000,7 @@ impl App {
         match pandeh_lookup::queue_update_checks(&self.conn, pandeh_core::now_ms(), 25) {
             Ok(n) if n > 0 => {
                 self.lookup_changed();
-                self.start_lookup(ctx);
+                self.start_lookup_by_itself(ctx);
             }
             Ok(_) => {}
             Err(e) => {
@@ -3911,42 +4039,109 @@ impl App {
         if self.lookup.running.load(Ordering::Relaxed) || self.downloads_busy() > 0 {
             return;
         }
+        if let Some((what, Held::Turn)) = self.look_for_background() {
+            pandeh_core::log::info("lookup", format!("Reading {what} in the background"));
+            self.start_lookup_by_itself(ctx);
+        }
+    }
+
+    /// What there is to read in the background, and what keeps it (`Held::Turn`: nothing).
+    fn look_for_background(&mut self) -> Option<(&'static str, Held)> {
+        if !self.lookup.enabled
+            || !(self.lookup.comments || self.lookup.notes || self.lookup.chapters)
+        {
+            return None;
+        }
+        let now = pandeh_core::now_ms();
         let sites = self.runnable_sites();
-        let statuses: Vec<QueueStatus> = sites
-            .iter()
-            .filter_map(|p| pandeh_lookup::status(&self.conn, *p).ok())
-            .collect();
-        let busy = statuses
-            .iter()
-            .any(|s| s.pending + s.identified > 0 || s.halted.is_some());
-        let comments = self.lookup.comments
-            && sites
-                .iter()
-                .any(|p| pandeh_lookup::comments_left(&self.conn, *p).is_ok_and(|n| n > 0));
-        // Notes need a sign-in (the popup is the account's).
-        let notes = self.lookup.notes
-            && sites.iter().any(|p| {
-                self.signed_in(p.site())
-                    && pandeh_lookup::notes_left(&self.conn, *p, pandeh_core::now_ms())
-                        .is_ok_and(|n| n > 0)
-            });
-        let chapters = self.lookup.chapters
-            && sites.iter().any(|p| {
-                pandeh_lookup::chapters_left(&self.conn, *p, pandeh_core::now_ms())
-                    .is_ok_and(|n| n > 0)
-            });
-        if !busy && (comments || notes || chapters) {
-            pandeh_core::log::info(
-                "lookup",
-                if comments {
-                    "Reading uploader comments in the background"
-                } else if notes {
-                    "Reading favorite notes in the background"
-                } else {
-                    "Reading Koakuma's chapters in the background"
-                },
-            );
-            self.start_lookup(ctx);
+        let mut found: Option<(&'static str, Held)> = None;
+        let mut stopped = false;
+        for p in sites {
+            // Notes need a sign-in (the popup is the account's).
+            let signed_in = self.signed_in(p.site());
+            let next = |cap| pandeh_lookup::background_next(&self.conn, p, cap, signed_in, now);
+            let status = pandeh_lookup::status(&self.conn, p).unwrap_or_default();
+            // With something in the queue it is the queue's turn, which Start or a resumed
+            // site sets going.
+            if status.pending + status.identified > 0 {
+                return None;
+            }
+            stopped |= status.halted.is_some();
+            let cap = self.pace(p.pace_key()).cap();
+            if let Some(b) = next(cap) {
+                found = found
+                    .filter(|f| f.1 == Held::Turn)
+                    .or(Some((b.label(), Held::Turn)));
+            } else if let Some(b) = next(i64::MAX) {
+                found = found.or(Some((b.label(), Held::Limit)));
+            }
+        }
+        found.map(|(what, why)| (what, if stopped { Held::Stopped } else { why }))
+    }
+
+    /// What there is to read in the background that no run is reading now, and why not.
+    pub fn background_held(&mut self) -> Option<(&'static str, Held)> {
+        if self.lookup.running.load(Ordering::Relaxed) {
+            self.lookup.held = None;
+            return None;
+        }
+        if self
+            .lookup
+            .held
+            .as_ref()
+            .is_none_or(|h| h.0.elapsed() > Duration::from_secs(30))
+        {
+            self.lookup.held = Some((Instant::now(), self.look_for_background()));
+        }
+        let (what, why) = self.lookup.held.as_ref()?.1?;
+        let why = match why {
+            Held::Turn if self.lookup.paused_by_hand => Held::ByHand,
+            Held::Turn if self.downloads_busy() > 0 => Held::Downloads,
+            why => why,
+        };
+        Some((what, why))
+    }
+}
+
+/// Why something to be read in the background isn't being read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// The user paused the lookup.
+    ByHand,
+    /// A site stopped it.
+    Stopped,
+    /// Its share of today's requests is used up.
+    Limit,
+    Downloads,
+    /// Nothing: it starts at the next look.
+    Turn,
+}
+
+/// What a running lookup is at: its queue, or what it reads without one.
+fn at_work(waiting: i64) -> String {
+    if waiting > 0 {
+        format!("Working · {waiting} waiting")
+    } else {
+        "Nothing waiting · reading in the background".into()
+    }
+}
+
+/// The Start button: works through the queue, or goes on with the background reading that
+/// Pause stopped too.
+fn start_button(app: &mut App, ui: &mut egui::Ui, waiting: i64, able: bool) {
+    let paused = waiting == 0 && matches!(app.background_held(), Some((_, Held::ByHand)));
+    let button = ui.add_enabled(able && (waiting > 0 || paused), egui::Button::new("Start"));
+    let button = if paused {
+        button.on_hover_text("Nothing is waiting; goes on with what is read in the background")
+    } else {
+        button
+    };
+    if button.clicked() {
+        let ctx = ui.ctx().clone();
+        if paused {
+            app.start_lookup_by_itself(&ctx);
+        } else {
+            app.start_lookup(&ctx);
         }
     }
 }
@@ -4033,6 +4228,7 @@ fn comments_setting(app: &mut App, ui: &mut egui::Ui) {
         app.lookup.comments = on;
         app.save_setting(pandeh_lookup::COMMENTS_SETTING, (on as u8).to_string());
         app.lookup.next_comments = None;
+        app.lookup.held = None;
     }
 }
 
@@ -4073,6 +4269,7 @@ fn notes_setting(app: &mut App, ui: &mut egui::Ui) {
         app.lookup.notes = on;
         app.save_setting(pandeh_lookup::NOTES_SETTING, (on as u8).to_string());
         app.lookup.next_comments = None;
+        app.lookup.held = None;
     }
 }
 
@@ -4114,6 +4311,7 @@ fn chapters_setting(app: &mut App, ui: &mut egui::Ui) {
         app.lookup.chapters = on;
         app.save_setting(pandeh_lookup::CHAPTERS_SETTING, (on as u8).to_string());
         app.lookup.next_comments = None;
+        app.lookup.held = None;
     }
 }
 

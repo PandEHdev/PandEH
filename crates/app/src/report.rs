@@ -57,13 +57,10 @@ fn replace_ignoring_case(text: &str, find: &str, with: &str) -> String {
 impl App {
     /// The report's text.
     pub fn problem_report(&self) -> String {
-        let scrub = self.scrub_reports;
-        let words = |t: &str| {
-            if scrub {
-                crate::scrub::text(t)
-            } else {
-                t.to_string()
-            }
+        let anon = self.anonymizer();
+        let words = |t: &str| match &anon {
+            Some(a) => a.text(t),
+            None => t.to_string(),
         };
         let mut r = String::new();
         let mut line = |s: String| {
@@ -80,11 +77,8 @@ impl App {
             "Made {}",
             pandeh_core::log::stamp(pandeh_core::now_ms())
         ));
-        if scrub {
-            line(format!(
-                "Gallery data left out: {} stands for anything that isn't PandEH's own wording",
-                crate::scrub::GAP
-            ));
+        if anon.is_some() {
+            line("Gallery data is anonymized: [gallery #12] is one of the library's, by its number in PandEH (id:12 in the search box finds it); [text 3] and the like are the same thing wherever they come again".into());
         } else {
             line(format!(
                 "Data folder: {}",
@@ -94,7 +88,7 @@ impl App {
         if let Some(c) = pandeh_core::log::previous_crash() {
             line(format!(
                 "The last session crashed: {}",
-                if scrub { crate::scrub::crash(&c) } else { c }
+                anon.as_ref().map_or(c.clone(), |a| a.crash(&c))
             ));
         }
 
@@ -182,10 +176,11 @@ impl App {
                 || k.starts_with("newer_auto:")
                 || k == "newer_gp"
                 || k == "newer_archives"
+                || k == pandeh_core::dupes::COMPARED
             {
                 continue;
             }
-            if scrub {
+            if anon.is_some() {
                 line(crate::scrub::setting(&k, &v));
                 continue;
             }
@@ -204,12 +199,21 @@ impl App {
         line(String::new());
         line(format!("== The log's last {LOG_LINES} lines"));
         let tail = pandeh_core::log::tail(LOG_LINES);
-        line(if scrub {
-            crate::scrub::log(&tail)
-        } else {
-            tail
-        });
+        line(anon.as_ref().map_or(tail.clone(), |a| a.log(&tail)));
+
+        // Last, once every label has been given.
+        if let Some(legend) = anon.map(|a| a.legend(&self.conn)).filter(|l| !l.is_empty()) {
+            line(String::new());
+            line("== What the names are like (those not listed are short and plain)".into());
+            legend.into_iter().for_each(&mut line);
+        }
         hide_user(&r)
+    }
+
+    /// For text others will see, unless the user turned that off.
+    pub fn anonymizer(&self) -> Option<crate::scrub::Anonymizer> {
+        self.scrub_reports
+            .then(|| crate::scrub::Anonymizer::new(&self.conn))
     }
 
     /// Copies the report and says so.
@@ -217,7 +221,7 @@ impl App {
         ctx.copy_text(self.problem_report());
         self.status = Some(
             if self.scrub_reports {
-                "Problem report copied, without gallery data: paste it into a message."
+                "Problem report copied, gallery data anonymized: paste it into a message."
             } else {
                 "Problem report copied, gallery names in the log included: paste it into a message."
             }
@@ -227,13 +231,13 @@ impl App {
 }
 
 /// The hover text of the button that copies a report.
-pub const REPORT_HOVER: &str = "Copies PandEH's version, settings, lookup and download state and the log's last lines, for a message about a problem. Sign-ins, keys and your Windows user folder are always left out, and gallery data too with the option beside it.";
+pub const REPORT_HOVER: &str = "Copies PandEH's version, settings, lookup and download state and the log's last lines, for a message about a problem. Sign-ins, keys and your Windows user folder are always left out, and gallery data is anonymized with the option beside it.";
 
-/// Beside the buttons that copy: whether gallery data is left out.
+/// Beside the buttons that copy: whether gallery data is anonymized.
 pub fn scrub_option(app: &mut App, ui: &mut egui::Ui) {
     if ui
-        .checkbox(&mut app.scrub_reports, "Leave out gallery data")
-        .on_hover_text("Titles, artists, tags, searches, links, gallery numbers, folders and file names: only PandEH's own wording and small numbers are kept. For reports others will see")
+        .checkbox(&mut app.scrub_reports, "Anonymize gallery data")
+        .on_hover_text("Titles, artists, tags, searches, links, folders and file names are replaced with labels. A gallery of yours goes by its number here, which says nothing to anyone else: search id:12 to see which one [gallery #12] is. For reports others will see")
         .changed()
     {
         app.save_setting("report_scrub", (app.scrub_reports as u8).to_string());

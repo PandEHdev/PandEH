@@ -565,6 +565,7 @@ fn worker(shared: Arc<Shared>) {
     while let Some(task) = next_task(&shared) {
         match task {
             Task::Read(want) => {
+                let _on = crate::log::on_gallery(want.key.0);
                 let start = std::time::Instant::now();
                 let result = crate::io::read_page(&want.source);
                 let end = std::time::Instant::now();
@@ -599,6 +600,7 @@ fn worker(shared: Arc<Shared>) {
                 (shared.notify)();
             }
             Task::Decode(want, variant, bytes) => {
+                let _on = crate::log::on_gallery(want.key.0);
                 let start = std::time::Instant::now();
                 let result = decode_page(&bytes, variant);
                 let end = std::time::Instant::now();

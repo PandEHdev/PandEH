@@ -536,6 +536,8 @@ impl App {
 
     pub fn tags_changed(&mut self, gid: i64) {
         self.gtags.remove(&gid);
+        // Which copy of a duplicate group to keep goes by tags too.
+        self.doubles.preferred.retain(|ids, _| !ids.contains(&gid));
         if self.org.details.as_ref().is_some_and(|d| d.0 == gid) {
             self.org.details = None;
         }
@@ -672,6 +674,11 @@ impl App {
             self.downloads.show_settings = !self.downloads.show_settings;
             let on = self.downloads.show_settings as u8;
             return self.save_setting("downloads_sidebar", on.to_string());
+        }
+        if self.lookup.open {
+            self.lookup.show_settings = !self.lookup.show_settings;
+            let on = self.lookup.show_settings as u8;
+            return self.save_setting("lookup_sidebar", on.to_string());
         }
         if self.ai.open {
             self.ai.show_settings = !self.ai.show_settings;
@@ -999,6 +1006,7 @@ pub fn details_panel(app: &mut App, ui: &mut egui::Ui) {
     }
     let ctx = ui.ctx().clone();
     let gid = app.current_gid();
+    let _on = gid.map(pandeh_core::log::on_gallery);
     let card = gid.and_then(|id| app.card(id));
     if let Some(id) = gid {
         let stale = app
@@ -1196,14 +1204,18 @@ pub fn details_panel(app: &mut App, ui: &mut egui::Ui) {
             n => format!("read {n} times"),
         };
         let opened = g.last_read_at.map_or("never opened".to_string(), |t| format!("last opened {}", date(t)));
-        ui.weak(format!("{times} · added {} · {opened}", date(g.added_at)));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.weak(format!("{times} · added {} · {opened} · ", date(g.added_at)));
+            ui.weak(format!("#{}", g.id)).on_hover_text(format!("This gallery's number in PandEH. An anonymized problem report names it by this; id:{} in the search box finds it", g.id));
+        });
         // Everything here is laid out right to left with the flexible part last, so
         // it takes exactly the width left over and never pushes the panel wider.
         let links = app.org.details.as_ref().map(|d| d.2.clone()).unwrap_or_default();
         for (url, site) in &links {
             let name = pandeh_lookup::provider(site).map_or("Source", |p| p.name());
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), ui.spacing().interact_size.y), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("✖").on_hover_text("Forget this link").clicked() {
+                if ui.small_button("✖").on_hover_text("Forget this link, and the tags that came from it").clicked() {
                     link_remove = Some(url.clone());
                 }
                 if ui.small_button("Copy").clicked() {
@@ -1356,11 +1368,22 @@ pub fn details_panel(app: &mut App, ui: &mut egui::Ui) {
     }
     if let Some(url) = link_remove {
         let summary = format!("Unlinked {url}: {}", history::what(&app.conn, &[gid]));
-        let _ = history::change(&app.conn, "lookup", &summary, &[gid], |c| {
-            pandeh_core::db::remove_source(c, gid, &url)
+        let fetch = app.lookup.enabled;
+        let left = history::change(&app.conn, "lookup", &summary, &[gid], |c| {
+            pandeh_lookup::unlink(c, gid, &url, fetch, pandeh_core::now_ms())
         });
+        app.org.link_note = match left {
+            Ok(true) => {
+                app.start_lookup(&ctx);
+                Some((gid, "Link removed. The tags of the one left are being read, and will replace these.".to_string()))
+            }
+            Ok(false) => None,
+            Err(e) => Some((gid, format!("Could not remove the link: {e:#}"))),
+        };
         app.tags_changed(gid);
         app.cards.remove(&gid);
+        app.lookup_changed();
+        app.load_saved_dupes();
     }
     if let Some(url) = link_add {
         app.org.link_input.clear();

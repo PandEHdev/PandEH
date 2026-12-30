@@ -1011,6 +1011,17 @@ fn one_way_at_its_limit_does_not_hold_up_the_other() {
         matches!(&got, Step::Wait(until, w) if *until == NOW + 1 + DAY / 2 && w.contains("image limit")),
         "{got:?}"
     );
+    // Paused at the share set in Downloads: it goes on by itself, and this waits for that.
+    conn.execute(
+        "UPDATE downloads SET state='paused', error='paused at 70% of the image limit' WHERE gallery_url LIKE '%/g/102/%'",
+        [],
+    )
+    .unwrap();
+    let got = step(&conn, &s, &rules, NOW + 2);
+    assert!(
+        matches!(&got, Step::Wait(_, w) if w.contains("share of the image limit")),
+        "{got:?}"
+    );
     // With room for archives, those go on while the images rest.
     let more = Rules {
         day_bytes: 1000 * MIB,
@@ -1018,6 +1029,33 @@ fn one_way_at_its_limit_does_not_hold_up_the_other() {
     };
     assert!(matches!(step(&conn, &s, &more, NOW + 3), Step::Queued(_)));
     assert_eq!((mode(&conn, 103).as_str(), s.asked()), ("", 2));
+}
+
+#[test]
+fn one_linked_on_e_hentai_that_only_exhentai_shows_is_got_from_there() {
+    let on_eh = |gid: i64| link(gid).replace("//exhentai", "//e-hentai");
+    let with = |cookie: &str| {
+        let (_tmp, conn) = library(&[1]);
+        conn.execute("UPDATE gallery_chain SET current_url=?1", [on_eh(101)])
+            .unwrap();
+        // Its page is at ExHentai's address only.
+        let s = site();
+        s.gallery(101, 10, "Free!");
+        newer::price_is_shown(&conn, NOW).unwrap();
+        let rules = Rules {
+            free_only: true,
+            ..Rules::default()
+        };
+        let got = newer::step(&conn, &s, &s, Some(cookie), &rules, NOW, &|| {}).unwrap();
+        (got, s.read(&on_eh(101)), s.read(&link(101)), s.asked())
+    };
+    let (got, eh, ex, asked) = with(SIGNED_IN);
+    assert!(matches!(got, Step::Queued(_)), "{got:?}");
+    assert_eq!((eh, ex, asked), (1, 1, 1));
+    // Without ExHentai's sign-in it isn't asked.
+    let (got, eh, ex, asked) = with("ipb_member_id=1; ipb_pass_hash=x");
+    assert!(matches!(got, Step::Skipped(_)), "{got:?}");
+    assert_eq!((eh, ex, asked), (1, 0, 0));
 }
 
 #[test]

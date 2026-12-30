@@ -879,6 +879,7 @@ mod tests {
         Ended {
             text: "Downloaded Lantern Street".into(),
             ok,
+            saved: None,
             by_itself,
         }
     }

@@ -49,7 +49,7 @@ It's a single Windows program, written in Rust with a GPU-drawn interface (egui)
 - A language model, on your own computer by default (Ollama, for one), goes through the galleries waiting for review and suggests an answer for each. Nothing changes until you accept it.
 
 **Browser companion and downloads**
-- A userscript for Violentmonkey or Tampermonkey, installed from Settings, adds buttons to gallery pages on E-Hentai, ExHentai, Koakuma, panda.chaika.moe and HentaiNexus. They send the gallery to PandEH to link and tag, and show when you already have it or an older version of it.
+- A userscript, installed from Settings into a userscript manager ([Violentmonkey](https://violentmonkey.github.io/), for one), adds buttons to gallery pages on E-Hentai, ExHentai, Koakuma, panda.chaika.moe and HentaiNexus. They send the gallery to PandEH to link and tag, and show when you already have it or an older version of it.
 - Archive downloads can be handed to PandEH instead of the browser. It downloads them a few at a time, resumes after interruptions, names them from the gallery's title through your naming template, and links each one to its gallery page when it lands in the library.
 - The script talks only to PandEH on your own computer (`127.0.0.1`, with a key). PandEH never requests archives from E-Hentai itself; you start each one in the browser.
 
@@ -93,7 +93,7 @@ On first start, a short setup walks through library folders, online lookup, sign
 
 1. Open **Settings → Library folders…** and add the folder that holds your galleries. Add your unread folder too and mark it as an *inbox*. The first scan runs in the background, and galleries appear as they're found.
 2. To use online lookup, open **Lookup → Settings**, switch on the sites you want, and sign in if you use ExHentai.
-3. For the browser buttons and downloads, install a userscript manager in your browser, then use **Install the userscript** under Browser companion in Settings.
+3. For the browser buttons and downloads, install a userscript manager in your browser (try [Violentmonkey](https://violentmonkey.github.io/), or any other one of your choosing), then use **Install the userscript** under Browser companion in Settings.
 
 App data (index, thumbnails, page cache, backups, logs) lives in `%LOCALAPPDATA%\PandEH`. A file named `portable` beside the executable moves it to a `data` folder there instead.
 
@@ -101,7 +101,7 @@ App data (index, thumbnails, page cache, backups, logs) lives in `%LOCALAPPDATA%
 
 ## Problems and ideas
 
-Open an [issue](https://github.com/PandEHdev/PandEH/issues). For a bug, **Copy a problem report** (click the status bar) gathers what helps and leaves out titles, links and folder names. Issues are public, so please don't put real gallery data, sign-ins or keys in them. Security problems: see [SECURITY.md](SECURITY.md).
+Open an [issue](https://github.com/PandEHdev/PandEH/issues). For a bug, **Copy a problem report** (click the status bar) gathers what helps, with titles, links and folder names anonymized. Issues are public, so please don't put real gallery data, sign-ins or keys in them. Security problems: see [SECURITY.md](SECURITY.md).
 
 ## Keyboard
 

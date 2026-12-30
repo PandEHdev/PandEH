@@ -684,6 +684,16 @@ fn once(conn: &Connection) -> Result<()> {
         crate::tags::merge_publisher_names(conn)?;
         set_setting(conn, "publisher_names_v1", "1")?;
     }
+    // Galleries linked on e-hentai.org that only ExHentai still shows had their uploader comment
+    // asked for at the wrong address, and were noted as having none: looked for once more.
+    if get_setting(conn, "comments_on_exhentai_v1").is_none() {
+        conn.execute(
+            "UPDATE galleries SET comment_read_at=0 WHERE comment_read_at>0 AND description=''
+                AND id IN (SELECT gallery_id FROM gallery_sources WHERE site='e-hentai')",
+            [],
+        )?;
+        set_setting(conn, "comments_on_exhentai_v1", "1")?;
+    }
     Ok(())
 }
 

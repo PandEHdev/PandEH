@@ -531,6 +531,11 @@ pub struct Row {
 }
 
 impl Row {
+    /// Paused at the share of the image limit set in Settings: it goes on by itself.
+    pub fn resting(&self) -> bool {
+        self.state == "paused" && is_rest(&self.error)
+    }
+
     /// The gallery page the browser sent with it: titles, category, pages, tags.
     pub fn sent(&self) -> Option<crate::companion::Sent> {
         serde_json::from_str::<serde_json::Value>(&self.data)
@@ -769,6 +774,8 @@ pub struct Ended {
     /// What came of it, with its name.
     pub text: String,
     pub ok: bool,
+    /// Where it was saved.
+    pub saved: Option<PathBuf>,
     /// A newer version PandEH downloaded by itself, rather than one the user added.
     pub by_itself: bool,
 }
@@ -812,7 +819,30 @@ impl Manager {
         } else {
             "UPDATE downloads SET state='paused' WHERE state IN ('active', 'queued')"
         };
-        pandeh_core::db::open(&db_path)?.execute(unfinished, [])?;
+        let conn = pandeh_core::db::open(&db_path)?;
+        conn.execute(unfinished, [])?;
+        if resume {
+            // Until 1.3.0 a download stopped at PandEH's own ceiling was a failed one.
+            let old = conn.execute(
+                "UPDATE downloads SET state='paused', error=?1 || substr(error, length('stopped at ') + 1)
+                  WHERE state='failed' AND mode=?2 AND error LIKE 'stopped at %of the image limit%'",
+                params![REST, BY_IMAGES],
+            )?;
+            if old > 0 {
+                pandeh_core::db::set_setting(
+                    &conn,
+                    REST_UNTIL,
+                    &pandeh_core::now_ms().to_string(),
+                )?;
+            }
+        } else {
+            // Resumed by hand only, these too.
+            conn.execute(
+                "UPDATE downloads SET error='' WHERE state='paused' AND error LIKE ?1 || '%'",
+                [REST],
+            )?;
+        }
+        drop(conn);
         let inner = Arc::new(Inner {
             db_path,
             fetch,
@@ -854,7 +884,8 @@ impl Manager {
             .clone()
     }
 
-    /// Stop a running or queued download; its partial file is kept for resuming.
+    /// Stop a running or queued download; its partial file is kept for resuming. One resting at
+    /// the image limit no longer goes on by itself.
     pub fn pause(&self, conn: &Connection, id: i64) -> Result<()> {
         self.inner.pause(conn, id)
     }
@@ -913,6 +944,10 @@ impl Inner {
         conn.execute(
             "UPDATE downloads SET state='paused' WHERE id=?1 AND state IN ('queued', 'active')",
             [id],
+        )?;
+        conn.execute(
+            "UPDATE downloads SET error='' WHERE id=?1 AND state='paused' AND error LIKE ?2 || '%'",
+            params![id, REST],
         )?;
         if let Some(stop) = self
             .stops
@@ -1108,6 +1143,54 @@ fn next_to_start(conn: &Connection, room: usize) -> Vec<i64> {
     out
 }
 
+/// What the message of a download resting at PandEH's own ceiling starts with, in `error`: that
+/// is what tells it from one paused by hand.
+const REST: &str = "paused at ";
+/// The setting with when those go on (ms), and how long they rest. My Home is read before
+/// anything else is asked for then, so going on too early costs one page.
+const REST_UNTIL: &str = "image_rest_until";
+const REST_MS: i64 = 60 * 60_000;
+
+pub(crate) fn is_rest(error: &str) -> bool {
+    error.starts_with(REST)
+}
+
+/// When the downloads resting at the image limit go on, if any rest.
+pub(crate) fn rest_until(conn: &Connection) -> Option<i64> {
+    let until: i64 = pandeh_core::db::get_setting(conn, REST_UNTIL)?
+        .parse()
+        .ok()?;
+    // Further off than a rest is long: the clock was changed.
+    Some(until.min(pandeh_core::now_ms() + REST_MS))
+}
+
+/// Pause this one, and the E-Hentai ones waiting to go image by image: the limit is the
+/// account's, so each would only start to stop.
+fn rest(conn: &Connection, id: i64, why: &str) -> Result<()> {
+    let until = pandeh_core::now_ms() + REST_MS;
+    pandeh_core::db::set_setting(conn, REST_UNTIL, &until.to_string())?;
+    // One paused by hand meanwhile stays so.
+    conn.execute(
+        "UPDATE downloads SET state='paused', error=?2
+          WHERE (id=?1 AND state='active')
+             OR (state='queued' AND mode=?3 AND url LIKE 'https://e%hentai.org/%')",
+        params![id, why, BY_IMAGES],
+    )?;
+    Ok(())
+}
+
+/// Those that rested long enough wait their turn again.
+fn end_rest(conn: &Connection) -> Result<()> {
+    if rest_until(conn).is_some_and(|until| until <= pandeh_core::now_ms()) {
+        conn.execute(
+            "UPDATE downloads SET state='queued', error='' WHERE state='paused' AND error LIKE ?1 || '%'",
+            [REST],
+        )?;
+        pandeh_core::db::set_setting(conn, REST_UNTIL, "")?;
+    }
+    Ok(())
+}
+
 /// Start queued downloads while there is room; wait to be woken (or a second).
 fn schedule(inner: Arc<Inner>) {
     let conn = match pandeh_core::db::open(&inner.db_path) {
@@ -1128,6 +1211,12 @@ fn schedule(inner: Arc<Inner>) {
             .at_once
             .clamp(1, MAX_AT_ONCE);
         let running = inner.stops.lock().unwrap_or_else(|e| e.into_inner()).len();
+        if let Err(e) = end_rest(&conn) {
+            L::warn(
+                "download",
+                format!("Downloads paused at the image limit could not go on: {e:#}"),
+            );
+        }
         if running < at_once {
             let ids = next_to_start(&conn, at_once - running);
             for id in ids {
@@ -1182,6 +1271,8 @@ fn schedule(inner: Arc<Inner>) {
 pub(crate) enum Stop {
     /// Paused by the user (or the program closing).
     Paused,
+    /// PandEH's own share of the image limit is used: it goes on by itself later.
+    Rest(String),
     /// Worth trying again (network trouble).
     Retry(String),
     /// Not worth trying again without the user (a dead link, not an archive).
@@ -1201,14 +1292,19 @@ fn run(inner: &Inner, id: i64, stop: &AtomicBool) -> Option<Ended> {
         )
         .ok()?;
     let _running = L::begin("download", format!("Downloading {name}"));
-    let ended = |ok: bool, text: String| {
+    let by_itself = || {
         let page = conn.query_row("SELECT gallery_url FROM downloads WHERE id=?1", [id], |r| {
             r.get::<_, String>(0)
         });
+        page.is_ok_and(|p| crate::newer::by_itself(&conn, &p))
+    };
+    L::in_background(by_itself());
+    let ended = |saved: Option<PathBuf>, text: String| {
         Some(Ended {
             text,
-            ok,
-            by_itself: page.is_ok_and(|p| crate::newer::by_itself(&conn, &p)),
+            ok: saved.is_some(),
+            saved,
+            by_itself: by_itself(),
         })
     };
     let mut failures: i64 = conn
@@ -1241,11 +1337,18 @@ fn run(inner: &Inner, id: i64, stop: &AtomicBool) -> Option<Ended> {
                     );
                 }
                 L::info("download", format!("Downloaded {}", dest.display()));
-                return ended(true, format!("Downloaded {name}"));
+                return ended(Some(dest), format!("Downloaded {name}"));
             }
             Err(Stop::Paused) => {
                 let _ = conn.execute("UPDATE downloads SET state=CASE WHEN state='active' THEN 'queued' ELSE state END WHERE id=?1", [id]);
                 L::info("download", format!("Paused {name}"));
+                return None;
+            }
+            Err(Stop::Rest(why)) => {
+                if let Err(e) = rest(&conn, id, &why) {
+                    L::warn("download", format!("{name}: could not be paused: {e:#}"));
+                }
+                L::info("download", format!("{name}: {why}"));
                 return None;
             }
             Err(Stop::Retry(why)) if failures + 1 < MAX_FAILURES => {
@@ -1278,7 +1381,7 @@ fn run(inner: &Inner, id: i64, stop: &AtomicBool) -> Option<Ended> {
                     "UPDATE downloads SET state='failed', error=?2 WHERE id=?1",
                     params![id, why],
                 );
-                return ended(false, format!("Download failed: {name}: {why}"));
+                return ended(None, format!("Download failed: {name}: {why}"));
             }
             Err(Stop::Retry(why)) => {
                 let why = give_up_message(&why, mode == BY_IMAGES);
@@ -1292,7 +1395,7 @@ fn run(inner: &Inner, id: i64, stop: &AtomicBool) -> Option<Ended> {
                 } else {
                     "download it by hand in the browser"
                 };
-                return ended(false, format!("Download failed: {name}: {then}"));
+                return ended(None, format!("Download failed: {name}: {then}"));
             }
             Err(Stop::Fail(why)) => {
                 let _ = conn.execute(
@@ -1300,7 +1403,7 @@ fn run(inner: &Inner, id: i64, stop: &AtomicBool) -> Option<Ended> {
                     params![id, why],
                 );
                 L::warn("download", format!("{name} failed: {why}"));
-                return ended(false, format!("Download failed: {name}: {why}"));
+                return ended(None, format!("Download failed: {name}: {why}"));
             }
         }
     }
@@ -1531,34 +1634,58 @@ fn page_gap(s: &Settings) -> Duration {
 /// 2026): counted at the low end, so PandEH never thinks it has more room than it has.
 const REGEN_PER_MINUTE: f64 = 3.0;
 
-/// PandEH's own count of the account's image limit, so that My Home is read only on
-/// the first gallery image download of a day (by GMT date), not on every picture.
-/// Kept in the settings: the day read, what My Home said (used, limit), when, and the
-/// pictures fetched since.
+/// How old My Home's figure may get while pictures are fetched before it is read again. What a
+/// picture costs and how fast the count falls differ between accounts (what donators get, the
+/// server's load), and browsing counts too, so PandEH's own count drifts from the real one.
+const HOME_EVERY_MS: i64 = 30 * 60_000;
+/// Before stopping at the ceiling it is read again, unless it was read this lately.
+const HOME_AGAIN_MS: i64 = 5 * 60_000;
+/// Asking for a picture from another server ("reload broken image"): 50 hits (EHWiki, My Home).
+const RELOAD_COST: f64 = 50.0;
+
+/// Where the account's image limit stands: what My Home said, and PandEH's own count from
+/// there until it is read again, so that it isn't read on every picture. Kept in the settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quota {
-    pub day: i64,
-    pub used: f64,
+    /// What My Home said, and when.
+    pub home: f64,
     pub max: f64,
-    pub at_ms: i64,
-    pub since: f64,
+    pub home_at: i64,
+    /// The count at `level_at`: every picture's cost added, what regenerated taken off.
+    pub level: f64,
+    pub level_at: i64,
+    /// What PandEH's pictures cost since My Home was read.
+    pub hits: f64,
 }
 
 impl Quota {
-    /// Today's count (GMT), if My Home was read today.
-    pub fn today(conn: &Connection) -> Option<Quota> {
-        Self::load(conn).filter(|q| q.day == gmt_day(pandeh_core::now_ms()))
+    fn read(used: i64, max: i64, now_ms: i64) -> Quota {
+        Quota {
+            home: used as f64,
+            max: max as f64,
+            home_at: now_ms,
+            level: used as f64,
+            level_at: now_ms,
+            hits: 0.0,
+        }
     }
 
+    /// The count, if My Home was read in the last day.
+    pub fn lately(conn: &Connection) -> Option<Quota> {
+        Self::load(conn).filter(|q| pandeh_core::now_ms() - q.home_at < 86_400_000)
+    }
+
+    /// Five numbers are from before 1.3.0, whose count never went down: not used.
     fn load(conn: &Connection) -> Option<Quota> {
         let v = pandeh_core::db::get_setting(conn, "image_quota")?;
         let n: Vec<f64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-        (n.len() == 5).then(|| Quota {
-            day: n[0] as i64,
-            used: n[1],
-            max: n[2],
-            at_ms: n[3] as i64,
-            since: n[4],
+        (n.len() == 6).then(|| Quota {
+            home: n[0],
+            max: n[1],
+            home_at: n[2] as i64,
+            level: n[3],
+            level_at: n[4] as i64,
+            hits: n[5],
         })
     }
 
@@ -1567,17 +1694,31 @@ impl Quota {
             conn,
             "image_quota",
             &format!(
-                "{},{},{},{},{}",
-                self.day, self.used, self.max, self.at_ms, self.since
+                "{},{},{},{},{},{}",
+                self.home, self.max, self.home_at, self.level, self.level_at, self.hits
             ),
         );
     }
 
-    /// Where the limit stands now: what My Home said, less what has regenerated since,
-    /// plus every picture fetched since (one hit each).
+    /// Where the limit stands now: the count, less what has regenerated since.
     pub fn now(&self, now_ms: i64) -> f64 {
-        let minutes = (now_ms - self.at_ms).max(0) as f64 / 60_000.0;
-        (self.used - minutes * REGEN_PER_MINUTE).max(0.0) + self.since
+        let minutes = (now_ms - self.level_at).max(0) as f64 / 60_000.0;
+        (self.level - minutes * REGEN_PER_MINUTE).max(0.0)
+    }
+
+    /// A picture was fetched.
+    pub fn add(&mut self, cost: f64, now_ms: i64) {
+        self.level = self.now(now_ms) + cost;
+        self.level_at = now_ms;
+        self.hits += cost;
+    }
+
+    /// Whether My Home should be read again: its figure is old, or the ceiling seems reached.
+    pub fn due(&self, now_ms: i64, pct: u8) -> bool {
+        let age = now_ms - self.home_at;
+        let full = self.left(now_ms, pct).is_some_and(|left| left < 1.0);
+        // From the future: the clock was changed.
+        !(0..HOME_EVERY_MS).contains(&age) || (full && age >= HOME_AGAIN_MS)
     }
 
     /// The most downloads may use: `pct` percent of the limit (IMAGE_CEILING_MAX at most),
@@ -1780,9 +1921,9 @@ pub fn is_refusal(msg: &str) -> bool {
     msg.contains(BANNED) || msg.contains(REFUSED)
 }
 
-/// Whether an image download's error is the image limit: it can go on later by itself.
+/// Whether an image download's error is the site's image limit: it can go on later by itself.
 pub(crate) fn is_image_limit(msg: &str) -> bool {
-    msg.starts_with("stopped at ") || msg.starts_with("the site's image limit is reached")
+    msg.starts_with("the site's image limit is reached")
 }
 
 /// The sign-in for E-Hentai's or ExHentai's pages: the site's own, else the other's.
@@ -1800,8 +1941,8 @@ pub fn eh_session(site: &str) -> Option<String> {
 /// page and the picture it shows (the resized one, as the viewer shows it), into a
 /// folder beside the downloads that is packed into an archive at the end. Pictures
 /// already in that folder are kept, so a pause or a retry carries on where it stopped.
-/// The image limit: signed in, My Home is read on the first such download of a GMT day;
-/// from then on PandEH counts (see Quota) and stops before the limit. Signed out
+/// The image limit: signed in, My Home is read at the start, every half hour and before
+/// stopping; in between PandEH counts (see Quota) and stops before the limit. Signed out
 /// (the limit is the IP address's then), and in any case, it stops at the site's
 /// "limit reached" picture.
 fn fetch_images(
@@ -1834,12 +1975,26 @@ fn fetch_images(
     let signed_in = session
         .as_deref()
         .is_some_and(|c| c.contains("ipb_member_id"));
+    // ExHentai's, for what E-Hentai no longer shows.
+    let ex_cookie = if ex {
+        cookie.clone()
+    } else {
+        eh_session(crate::ehentai::EX_SITE)
+            .filter(|c| c.contains("igneous"))
+            .map(|c| format!("{c}; nw=1"))
+    };
+    let cookie_for = |u: &str| {
+        ex_cookie
+            .as_deref()
+            .filter(|_| u.starts_with("https://exhentai.org/"))
+            .or(cookie.as_deref())
+    };
     // Pictures fetched in this download so far, for what a ban notice is told.
     let fetched_here = std::cell::Cell::new(0usize);
     let get = |u: &str| -> std::result::Result<String, Stop> {
         let (status, text) = inner
             .fetch
-            .page(u, cookie.as_deref())
+            .page(u, cookie_for(u))
             .map_err(|e| Stop::Retry(format!("{e:#}")))?;
         if let Some(why) = refused(&text, pandeh_core::now_ms()) {
             let counts = LimitHit::record(conn, "a temporary ban", fetched_here.get());
@@ -1847,9 +2002,7 @@ fn fetch_images(
         }
         match status {
             200 => Ok(text),
-            404 | 410 => Err(Stop::Fail(format!(
-                "the gallery page is gone (HTTP {status})"
-            ))),
+            404 | 410 => Err(Stop::Fail(format!("{PAGE_GONE} (HTTP {status})"))),
             s => Err(Stop::Retry(format!("the site answered HTTP {s}"))),
         }
     };
@@ -1864,40 +2017,72 @@ fn fetch_images(
         Ok(())
     };
     // The image limit is the account's, shared by both sites; only E-Hentai shows it.
-    // Read once a GMT day; counted here after that.
-    let today = gmt_day(pandeh_core::now_ms());
-    let mut quota = Quota::load(conn).filter(|q| q.day == today);
-    // My Home without numbers (IP-based limits) is read once a day too: its note is kept.
-    if quota.is_none() && signed_in && limit_note_today(conn).is_none() {
+    let mut quota = Quota::load(conn).filter(|_| signed_in);
+    // When this download last asked for it: one that can't be read isn't asked for on every picture.
+    let asked = std::cell::Cell::new(0i64);
+    let read_home = |quota: &mut Option<Quota>| -> std::result::Result<(), Stop> {
+        asked.set(pandeh_core::now_ms());
         let page = get("https://e-hentai.org/home.php")?;
+        let now = pandeh_core::now_ms();
         match crate::ehentai::image_limit(&page) {
             Some((used, max)) => {
-                L::info("download", format!("Image limit on My Home: {used} of {max}"));
-                let q = Quota { day: today, used: used as f64, max: max as f64, at_ms: pandeh_core::now_ms(), since: 0.0 };
+                // Beside PandEH's own count: over a few of these its drift shows.
+                let counted = quota.map_or(String::new(), |q| {
+                    format!(
+                        " (PandEH had counted about {:.0}, {:.0} of it since {})",
+                        q.now(now),
+                        q.hits,
+                        &pandeh_core::log::stamp(q.home_at)[..16]
+                    )
+                });
+                L::info("download", format!("Image limit on My Home: {used} of {max}{counted}"));
+                let q = Quota::read(used, max, now);
                 q.save(conn);
-                quota = Some(q);
+                *quota = Some(q);
             }
             None => match crate::ehentai::image_limit_note(&page) {
                 Some(note) => {
                     L::info("download", format!("Image limit on My Home: {note} (no numbers; stopping only at the site's limit picture or a ban, and counting pictures)"));
-                    let _ = pandeh_core::db::set_setting(conn, "image_limit_note", &format!("{today}|{note}"));
+                    let _ = pandeh_core::db::set_setting(conn, "image_limit_note", &format!("{}|{note}", gmt_day(now)));
+                    let _ = pandeh_core::db::set_setting(conn, "image_quota", "");
+                    *quota = None;
                 }
-                None => L::warn("download", "The image limit could not be read from My Home; stopping only at the site's limit picture".to_string()),
+                None => L::warn("download", "The image limit could not be read from My Home; going by PandEH's own count, if there is one, and the site's limit picture".to_string()),
             },
         }
-        wait()?;
-    }
-    let over = |q: &Option<Quota>| -> std::result::Result<(), Stop> {
-        match q.and_then(|q| q.left(pandeh_core::now_ms(), s.image_ceiling_pct).map(|left| (q, left))) {
-            Some((q, left)) if left < 1.0 => Err(Stop::Fail(format!(
-                "stopped at {}% of the image limit, as PandEH counts it (about {:.0} of {:.0}; the rest is left for browsing). It regenerates a few a minute, or reset it on E-Hentai's My Home for GP; Retry carries on where this stopped",
-                s.image_ceiling_pct.min(IMAGE_CEILING_MAX),
-                q.now(pandeh_core::now_ms()),
-                q.max
+        wait()
+    };
+    // Whether there is room for more, with My Home read again when it is time to.
+    let room = |quota: &mut Option<Quota>| -> std::result::Result<(), Stop> {
+        let pct = s.image_ceiling_pct;
+        let now = pandeh_core::now_ms();
+        if quota.is_some_and(|q| q.due(now, pct)) && now - asked.get() >= HOME_AGAIN_MS {
+            match read_home(quota) {
+                Err(Stop::Retry(why)) => L::warn(
+                    "download",
+                    format!("My Home could not be read ({why}); going by PandEH's own count of the image limit"),
+                ),
+                other => other?,
+            }
+        }
+        let now = pandeh_core::now_ms();
+        match quota.and_then(|q| q.left(now, pct).map(|left| (q, left))) {
+            Some((q, left)) if left < 1.0 => Err(Stop::Rest(format!(
+                "{REST}{}% of the image limit (about {:.0} of {:.0}, from My Home at {}; the rest is left for browsing). It goes on by itself at about {}, when there is room again, or with Resume",
+                pct.min(IMAGE_CEILING_MAX),
+                q.now(now),
+                q.max,
+                &pandeh_core::log::stamp(q.home_at)[11..16],
+                &pandeh_core::log::stamp(now + REST_MS)[11..16]
             ))),
             _ => Ok(()),
         }
     };
+    // My Home without numbers (IP-based limits) is read once a GMT day: its note is kept.
+    if quota.is_none() && signed_in && limit_note_today(conn).is_none() {
+        read_home(&mut quota)?;
+    }
+    room(&mut quota)?;
 
     no_folder(s)?;
     let work = work_path(&s.dir, id, name);
@@ -1909,14 +2094,13 @@ fn fetch_images(
         ))
     })?;
     // The page list, page by page of the gallery (20 to 200 thumbnails each, as the account shows them).
-    let list_pages = |gallery: &str| page_list(gallery, &get, &wait);
-    let (pages, _) = list_pages(&c.url)?;
+    let list_pages = |gallery: &str| page_list_either(gallery, ex_cookie.is_some(), &get, &wait);
+    let (shown_at, (pages, _)) = list_pages(&c.url)?;
     // A newer version of a copy here: the pages that copy has aren't fetched again.
     reuse_pages(conn, id, url, &pages, &work, s, stop, &|old| {
         wait()?;
-        list_pages(old)
+        list_pages(old).map(|(_, l)| l)
     })?;
-    over(&quota)?;
     // One picture, from the page that shows it: (the file, its extension, whether it is the original).
     let picture = |page: &crate::SitePage,
                    viewer: &str,
@@ -1930,7 +2114,7 @@ fn fetch_images(
             None
         };
         let body = match &original {
-            Some(o) => inner.fetch.open_signed(o, cookie.as_deref()),
+            Some(o) => inner.fetch.open_signed(o, cookie_for(o)),
             None => inner.fetch.open(img, 0),
         }
         .map_err(|e| Stop::Retry(format!("page {}: {e:#}", page.page)))?;
@@ -2019,11 +2203,11 @@ fn fetch_images(
             "UPDATE downloads SET bytes_done=?2, bytes_total=?3 WHERE id=?1",
             params![id, bytes as i64, total_guess as i64],
         );
-        over(&quota)?;
+        room(&mut quota)?;
         wait()?;
         let mut viewer_url = format!(
             "https://{}/s/{}/{}-{}",
-            url.split('/').nth(2).unwrap_or("e-hentai.org"),
+            shown_at.split('/').nth(2).unwrap_or("e-hentai.org"),
             page.code,
             c.id,
             page.page
@@ -2081,10 +2265,10 @@ fn fetch_images(
             original_cost(data.len() as u64)
         } else {
             1.0
-        };
+        } + RELOAD_COST * tries as f64;
         Tally::add(conn, cost);
         if let Some(q) = quota.as_mut() {
-            q.since += cost;
+            q.add(cost, pandeh_core::now_ms());
             q.save(conn);
         }
         L::progress(format!(
@@ -2377,6 +2561,34 @@ pub(crate) fn page_list(
     }
     pages.sort_by_key(|p| p.page);
     Ok((pages, total))
+}
+
+/// What the reason starts with when the site has no such gallery page.
+pub(crate) const PAGE_GONE: &str = "the gallery page is gone";
+
+/// `page_list`, on ExHentai when E-Hentai has no such page and there is a sign-in for it
+/// (`signed_in`). With the address it was found at.
+pub(crate) fn page_list_either(
+    gallery: &str,
+    signed_in: bool,
+    get: &dyn Fn(&str) -> std::result::Result<String, Stop>,
+    wait: &dyn Fn() -> std::result::Result<(), Stop>,
+) -> std::result::Result<(String, (Vec<crate::SitePage>, i64)), Stop> {
+    match (
+        page_list(gallery, get, wait),
+        crate::ehentai::on_exhentai(gallery),
+    ) {
+        (Err(Stop::Fail(why)), Some(there)) if signed_in && why.starts_with(PAGE_GONE) => {
+            wait()?;
+            let list = page_list(&there, get, wait)?;
+            L::info(
+                "download",
+                format!("{gallery} is not on E-Hentai: read on ExHentai instead"),
+            );
+            Ok((there, list))
+        }
+        (list, _) => Ok((gallery.to_string(), list?)),
+    }
 }
 
 /// A page of the site's list by what its file is called in an archive, for telling which

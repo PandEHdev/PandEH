@@ -349,11 +349,13 @@ impl Default for ListSpec {
 }
 
 impl ListSpec {
-    /// The search itself asks for the galleries the user hid (`internal:hidden`).
+    /// The search itself asks for the galleries the user hid (`internal:hidden`), or for
+    /// one gallery by its number, hidden or not.
     pub fn asks_for_hidden(&self) -> bool {
         use crate::search::Term;
         crate::search::parse(&self.query).iter().any(|(not, t)| {
-            !not && matches!(t, Term::Tag { namespace: Some(ns), name, .. } if ns == crate::internal::NAMESPACE && name == crate::internal::HIDDEN)
+            let hidden = matches!(t, Term::Tag { namespace: Some(ns), name, .. } if ns == crate::internal::NAMESPACE && name == crate::internal::HIDDEN);
+            !not && (hidden || matches!(t, Term::Number(_)))
         })
     }
 

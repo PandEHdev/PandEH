@@ -363,7 +363,7 @@ fn step_body(app: &mut App, ui: &mut egui::Ui) {
             intro(
                 ui,
                 "Browser companion",
-                "A userscript for Tampermonkey or Violentmonkey: gallery pages show whether the gallery is in your library, and can send it \
+                "A userscript for your browser: gallery pages show whether the gallery is in your library, and can send it \
                  here to download. Install it from here, then open any gallery page; the line below turns green once the script is set. \
                  It also brings your sign-in over: signed in on E-Hentai or HentaiNexus in the browser, click PandEH Script Settings in the \
                  site's top bar, then Send sign-in to PandEH (E-Hentai's covers ExHentai too), and the Sign-in step is done for that site.",

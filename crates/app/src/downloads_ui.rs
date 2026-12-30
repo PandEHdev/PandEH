@@ -54,6 +54,8 @@ pub struct DownloadsUi {
     rows: Option<(Vec<Row>, Instant)>,
     /// A finished download arrived while a scan was running: scan again after it.
     pub rescan: bool,
+    /// Files saved by finished downloads, not taken into the library yet.
+    pub arrived: Vec<PathBuf>,
     /// A download being renamed, and the new name.
     renaming: Option<(i64, String)>,
     /// `--demo-downloads` (screenshots): made-up progress in place of the manager's, which
@@ -88,6 +90,7 @@ impl Default for DownloadsUi {
             deleting: None,
             rows: None,
             rescan: false,
+            arrived: Vec::new(),
             renaming: None,
             demo: None,
         }
@@ -322,7 +325,7 @@ impl App {
         }
     }
 
-    /// A download finished (or failed): pick it up with a scan.
+    /// A download finished (or failed): what it saved is taken into the library.
     pub fn download_ended(&mut self, ctx: &egui::Context, ended: download::Ended) {
         let msg = ended.text.clone();
         if download::is_refusal(&msg) {
@@ -340,12 +343,23 @@ impl App {
         } else if self.notify.wants(&ended) {
             self.notify.ends.add(&ended, Instant::now());
         }
-        self.status = Some(msg);
-        self.downloads.rows = None;
-        if self.scan.is_some() {
-            self.downloads.rescan = true;
+        // One PandEH chose itself is only news when it fails.
+        if ended.ok && ended.by_itself {
+            pandeh_core::log::info("download", msg);
         } else {
-            self.start_scan(ctx, false);
+            self.status = Some(msg);
+        }
+        self.downloads.rows = None;
+        self.downloads.arrived.extend(ended.saved);
+        self.take_in_arrived(ctx);
+    }
+
+    /// Take in what downloads saved: those files alone, not the whole library. With a scan
+    /// running, once that is done.
+    pub fn take_in_arrived(&mut self, ctx: &egui::Context) {
+        if self.scan.is_none() && !self.downloads.arrived.is_empty() {
+            let files = std::mem::take(&mut self.downloads.arrived);
+            self.start_scan_of(ctx, files);
         }
     }
 
@@ -364,6 +378,8 @@ impl App {
             return;
         };
         let mut replaced: Vec<String> = Vec::new();
+        // Whether any of the downloads was the user's own doing.
+        let mut asked = false;
         for (id, dest, gallery_url) in list {
             let Some(gid) = self.gallery_at(Path::new(&dest)) else {
                 continue;
@@ -430,15 +446,16 @@ impl App {
                     self.cards.remove(&gid);
                     self.tags_changed(gid);
                     // A newer version: the copy it replaces is marked for deletion (reviewed in Tools).
-                    replaced.extend(
-                        pandeh_lookup::companion::mark_replaced(
-                            &self.conn,
-                            gid,
-                            &parent,
-                            pandeh_core::now_ms(),
-                        )
-                        .unwrap_or_default(),
-                    );
+                    let marked = pandeh_lookup::companion::mark_replaced(
+                        &self.conn,
+                        gid,
+                        &parent,
+                        pandeh_core::now_ms(),
+                    )
+                    .unwrap_or_default();
+                    asked |= !marked.is_empty()
+                        && !pandeh_lookup::newer::by_itself(&self.conn, &gallery_url);
+                    replaced.extend(marked);
                 }
                 Err(e) => {
                     pandeh_core::log::warn("download", format!("Could not link {dest}: {e:#}"))
@@ -447,10 +464,15 @@ impl App {
         }
         if !replaced.is_empty() {
             self.refresh_queued();
-            self.status = Some(match replaced.as_slice() {
+            let text = match replaced.as_slice() {
                 [one] => format!("A newer or fuller copy was downloaded: your rating, tags, collections and reading place moved to it, and {one} is marked for deletion (Tools → Delete queue)"),
                 many => format!("Newer or fuller copies were downloaded: what you gave {} copies they replace moved to them, and those are marked for deletion (Tools → Delete queue)", many.len()),
-            });
+            };
+            if asked {
+                self.status = Some(text);
+            } else {
+                pandeh_core::log::info("download", text);
+            }
         }
     }
 
@@ -640,6 +662,7 @@ fn state_text(r: &Row, live: Option<download::Live>) -> (String, Option<Color32>
         "paused" if r.done == 0 && r.note.starts_with("Already") => {
             ("Held: already in your library".into(), Some(NOTE))
         }
+        "paused" if r.resting() => ("Paused: image limit".into(), Some(NOTE)),
         "paused" => ("Paused".into(), None),
         "done" if r.linked => ("Linked".into(), Some(DONE)),
         "done" if !r.gallery_url.is_empty() => ("Done, links when scanned".into(), Some(DONE)),
@@ -691,6 +714,12 @@ fn act_buttons(ui: &mut egui::Ui, rows: &[&Row], act: &mut Option<(Vec<i64>, Act
     button("Resume", "", Act::Resume, &|r| {
         r.state == "paused" && !held(r)
     });
+    button(
+        "Keep paused",
+        "It doesn't go on by itself, only with Resume",
+        Act::Pause,
+        &Row::resting,
+    );
     // What a retry costs depends on how it is downloaded.
     let failed = |r: &Row| r.state == "failed";
     let archives = rows.iter().any(|r| failed(r) && !r.by_images);
@@ -1049,7 +1078,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                 app.downloads.picked.clear();
             }
         }
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("downloads-list").auto_shrink([false, false]).show(ui, |ui| {
             for (at_row, r) in rows.iter().enumerate() {
                 let l = live.get(&r.id).copied();
                 let (done, total) = l.map_or((r.done, r.total), |l| (l.done, l.total));
@@ -1142,6 +1171,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                 }
                 let resp = match r.state.as_str() {
                     "failed" => resp.on_hover_text(&r.error),
+                    "paused" if r.resting() => resp.on_hover_text(&r.error),
                     "done" => resp.on_hover_text("Double-click to read it"),
                     _ => resp,
                 };
@@ -1293,6 +1323,9 @@ fn details(
             ctx.open_url(egui::OpenUrl::new_tab(&r.gallery_url));
         }
     }
+    if r.resting() {
+        ui.add(egui::Label::new(egui::RichText::new(&r.error).color(NOTE)).wrap());
+    }
     // A finished one's only button is with those for its file, below.
     if r.state != "done" {
         ui.horizontal(|ui| act_buttons(ui, &[r], act));
@@ -1333,7 +1366,7 @@ fn details(
         } else if r.by_images {
             ui.weak("How");
             ui.label("Image by image, from the gallery page")
-                .on_hover_text("One picture at a time (as the site shows them to your account), about every three seconds. It stops at 70% of your image limit, as PandEH counts it, or at the site's limit picture; Retry carries on where it stopped.");
+                .on_hover_text("One picture at a time (as the site shows them to your account), about every three seconds. It pauses at 70% of your image limit, as E-Hentai's My Home shows it, and goes on by itself when there is room again. At the site's own limit picture it stops; Retry carries on from there.");
             ui.end_row();
             ui.weak("Image limit");
             let pct = app.downloads.image_ceiling_pct;
@@ -1519,9 +1552,9 @@ fn details(
     }
 }
 
-/// Where today's image limit stands, as PandEH counts it: the estimate against the
-/// limit and the cap, then what it is made of (pictures PandEH downloaded since My
-/// Home was read, and what My Home said, when). Read a few times a second at most.
+/// Where the image limit stands, as PandEH counts it: the estimate against the
+/// limit and the cap, then what it is made of (what My Home said, when, and what PandEH's
+/// pictures cost since). Read every two seconds at most.
 fn quota_lines(app: &App, ui: &egui::Ui, pct: u8) -> Vec<String> {
     let now = ui.input(|i| i.time);
     let id = egui::Id::unique("image-quota-shown");
@@ -1529,7 +1562,7 @@ fn quota_lines(app: &App, ui: &egui::Ui, pct: u8) -> Vec<String> {
     let q = match cached {
         Some((at, q)) if now - at <= 2.0 => q,
         _ => {
-            let q = download::Quota::today(&app.conn);
+            let q = download::Quota::lately(&app.conn);
             ui.data_mut(|m| m.insert_temp(id, (now, q)));
             q
         }
@@ -1549,7 +1582,7 @@ fn quota_lines(app: &App, ui: &egui::Ui, pct: u8) -> Vec<String> {
         let tally = download::Tally::now(&app.conn);
         let mut lines = vec![match download::limit_note_today(&app.conn) {
             Some(note) => format!("Image limit: My Home gives no number ({note})"),
-            None => "Image limit: not read today (PandEH reads it from E-Hentai's My Home at the day's first E-Hentai image download, when signed in)".to_string(),
+            None => "Image limit: not read lately (PandEH reads it from E-Hentai's My Home when an E-Hentai image download starts, when signed in)".to_string(),
         }];
         lines.push(if tally.level.round() < 1.0 {
             "PandEH's own image downloads: none still counting against it".to_string()
@@ -1571,23 +1604,23 @@ fn quota_lines(app: &App, ui: &egui::Ui, pct: u8) -> Vec<String> {
         }
         out
     };
-    let read_at: String = pandeh_core::log::stamp(q.at_ms)
+    let read_at: String = pandeh_core::log::stamp(q.home_at)
         .chars()
         .skip(11)
         .take(5)
         .collect();
     let mut lines = vec![
         format!(
-            "Image limit today: about {} of {} (the cap at {}% is {})",
+            "Image limit: about {} of {} (the cap at {}% is {})",
             n(q.now(pandeh_core::now_ms())),
             n(q.max),
             pct.min(download::IMAGE_CEILING_MAX),
             n(q.ceiling(pct))
         ),
         format!(
-            "{} pictures downloaded by PandEH · My Home said {} at {read_at}",
-            n(q.since),
-            n(q.used)
+            "My Home said {} at {read_at} · PandEH's pictures since then: about {} hits",
+            n(q.home),
+            n(q.hits)
         ),
     ];
     lines.extend(last_hit);
@@ -1773,10 +1806,10 @@ pub(crate) fn settings_body(app: &mut App, ui: &mut egui::Ui, warn_outside: bool
         ui.label("seconds").on_hover_text(format!("At least {} seconds: scraping a gallery is meant to be slow, and faster led to temporary bans", download::IMAGE_GAP_MIN));
     });
         ui.horizontal_wrapped(|ui| {
-        ui.label("Stop at");
+        ui.label("Pause at");
         changed |= ui.add(egui::DragValue::new(&mut d.image_ceiling_pct).range(10..=download::IMAGE_CEILING_MAX)).changed();
         ui.label("% of the image limit").on_hover_text(format!(
-            "At most {}%: the rest is left for browsing, and as a margin against a limit ban. Signed in, the limit is read from E-Hentai's My Home once a day (GMT) and counted from there",
+            "At most {}%: the rest is left for browsing, and as a margin against a limit ban. Signed in, your account's limit and where it stands are read from E-Hentai's My Home when a download starts, every half hour, and before pausing. It goes on by itself when there is room again",
             download::IMAGE_CEILING_MAX
         ));
     });

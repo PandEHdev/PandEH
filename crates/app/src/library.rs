@@ -183,6 +183,11 @@ pub fn grid(app: &mut App, ui: &mut egui::Ui) {
 
     keyboard(app, ui, cols);
     let viewport_h = ui.available_height();
+    let place = |i: usize| {
+        let top = (i / cols) as f32 * row_h;
+        Some((top, top + row_h))
+    };
+    keep_in_sight(app, place, place);
     let mut area = egui::ScrollArea::vertical()
         .id_salt("grid")
         .auto_shrink([false, false]);
@@ -201,6 +206,7 @@ pub fn grid(app: &mut App, ui: &mut egui::Ui) {
         let origin = ui.max_rect().min;
         ui.set_height(content_h);
         ui.set_width(avail_w);
+        app.list_seen = (viewport.min.y, viewport.max.y);
 
         // Bring the selected tile into view if the keyboard moved it off screen.
         if let Some(sel) = reveal {
@@ -537,6 +543,76 @@ fn tile(
         return (false, false, blank);
     }
     (resp.clicked(), resp.double_clicked(), blank)
+}
+
+impl App {
+    /// The list was read again and galleries came or went, a finished download say: the
+    /// gallery being read (in its own window), or else the selected one, is to stay in sight.
+    /// Not after a new search or sort, which starts at the top, nor when it was the selected
+    /// gallery itself that moved (rated, in a list by rating): the list stays put then.
+    /// `old` is the list before; `selected` and the reader still point into it.
+    pub(crate) fn hold_place(&mut self, old: &[i64]) {
+        let now_for = (self.spec.clone(), self.title_parts);
+        let same = self.listed_for.as_ref() == Some(&now_for);
+        self.listed_for = Some(now_for);
+        let open = self.reader.as_ref().map(|r| r.list_idx);
+        let held = open.or(self.selected).filter(|_| same);
+        let place = held.and_then(|at| Some((*old.get(at)?, at)));
+        let Some((gid, at)) = place else {
+            self.hold = None;
+            return;
+        };
+        if open.is_some() || same_neighbour(old, at, &self.ids) {
+            // Lists that came in while the library wasn't drawn: from the one last drawn.
+            self.hold = self.hold.filter(|h| h.0 == gid).or(Some((gid, at)));
+        } else {
+            self.hold = None;
+        }
+    }
+}
+
+/// Whether the gallery at `at` in `old` still has one of its neighbours beside it in `new`.
+fn same_neighbour(old: &[i64], at: usize, new: &[i64]) -> bool {
+    let Some(now) = new.iter().position(|id| *id == old[at]) else {
+        return false;
+    };
+    let beside =
+        |list: &[i64], i: usize| (i.checked_sub(1).map(|i| list[i]), list.get(i + 1).copied());
+    let ((a, b), (c, d)) = (beside(old, at), beside(new, now));
+    (a.is_some() && a == c) || (b.is_some() && b == d)
+}
+
+/// Scroll with the gallery `hold` names, if it was on screen. `before` and `now` give a
+/// place's top and bottom in the list as last drawn and as it is about to be.
+pub(crate) fn keep_in_sight(
+    app: &mut App,
+    before: impl Fn(usize) -> Option<(f32, f32)>,
+    now: impl Fn(usize) -> Option<(f32, f32)>,
+) {
+    let Some((gid, was)) = app.hold.take() else {
+        return;
+    };
+    if app.reveal.is_some() || app.scroll_to.is_some() {
+        return;
+    }
+    let at = app.ids.iter().position(|id| *id == gid);
+    if let (Some(b), Some(n)) = (before(was), at.and_then(now)) {
+        app.scroll_to = scroll_with(app.list_seen, b, n);
+    }
+}
+
+/// Where to scroll so that a row that was at `before` and is now at `now` stays in sight,
+/// `seen` being what was on screen. Nothing when it wasn't on screen, or need not move.
+fn scroll_with(seen: (f32, f32), before: (f32, f32), now: (f32, f32)) -> Option<f32> {
+    if before.1 <= seen.0 || before.0 >= seen.1 || before == now {
+        return None;
+    }
+    if seen.0 > 1.0 {
+        // Where it was on screen.
+        return Some((seen.0 + now.0 - before.0).max(0.0));
+    }
+    // At the top of the list what came in above shows too, for as long as there is room.
+    (now.1 > seen.1).then(|| (now.1 - (seen.1 - seen.0)).min(now.0))
 }
 
 pub(crate) fn keyboard(app: &mut App, ui: &mut egui::Ui, cols: usize) {
@@ -1050,6 +1126,47 @@ fn type_to_jump(app: &mut App, ui: &egui::Ui) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::{same_neighbour, scroll_with};
+
+    #[test]
+    fn a_gallery_stays_in_sight_when_others_come_in_above_it() {
+        // Scrolled down: it stays where it was on screen, up or down.
+        let seen = (300.0, 900.0);
+        assert_eq!(
+            scroll_with(seen, (400.0, 500.0), (500.0, 600.0)),
+            Some(400.0)
+        );
+        assert_eq!(
+            scroll_with(seen, (400.0, 500.0), (300.0, 400.0)),
+            Some(200.0)
+        );
+        assert_eq!(scroll_with(seen, (400.0, 500.0), (400.0, 500.0)), None);
+        // Not on screen before: the list is left alone.
+        assert_eq!(scroll_with(seen, (100.0, 200.0), (200.0, 300.0)), None);
+        assert_eq!(scroll_with(seen, (900.0, 999.0), (999.0, 1098.0)), None);
+        // At the top: the new ones show, until it would go off the bottom.
+        let top = (0.0, 600.0);
+        assert_eq!(scroll_with(top, (0.0, 100.0), (100.0, 200.0)), None);
+        assert_eq!(
+            scroll_with(top, (500.0, 600.0), (600.0, 700.0)),
+            Some(100.0)
+        );
+        // Taller than the screen: from its top.
+        assert_eq!(scroll_with(top, (0.0, 800.0), (800.0, 1600.0)), Some(800.0));
+    }
+
+    #[test]
+    fn a_gallery_that_moved_by_itself_is_not_followed() {
+        let old = [1, 2, 3, 4];
+        assert!(same_neighbour(&old, 1, &[9, 1, 2, 3, 4]));
+        assert!(same_neighbour(&old, 1, &[1, 9, 2, 3, 4]));
+        assert!(same_neighbour(&old, 1, &[2, 3, 4]));
+        // Rated, in a list by rating: to the other end.
+        assert!(!same_neighbour(&old, 1, &[1, 3, 4, 2]));
+        assert!(!same_neighbour(&old, 1, &[1, 3, 4]));
+        assert!(!same_neighbour(&[1], 0, &[1]));
+    }
+
     #[test]
     fn jump_keys_skip_leading_brackets_and_symbols() {
         assert_eq!(
@@ -1110,7 +1227,7 @@ pub fn side_or_bottom(ctx: &egui::Context, id: &'static str, width: f32) -> egui
     }
 }
 
-/// A view's own settings (Downloads, AI check): down the left as the library's sidebar is,
+/// A view's own settings (Downloads, Lookup, AI check): down the left as the library's sidebar is,
 /// scrolling when they are longer than the window, shown and hidden by `settings_toggle`.
 pub fn settings_side(
     ui: &mut egui::Ui,
@@ -1160,11 +1277,32 @@ pub fn settings_part<R>(
     tip: &str,
     body: impl FnOnce(&mut egui::Ui) -> R,
 ) -> Option<R> {
+    part(ui, title, tip, true, body)
+}
+
+/// `settings_part`, folded away to start with.
+pub fn settings_part_shut<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    tip: &str,
+    body: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
+    part(ui, title, tip, false, body)
+}
+
+fn part<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    tip: &str,
+    open: bool,
+    body: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
     ui.add_space(4.0);
     ui.separator();
     let part = egui::CollapsingHeader::new(egui::RichText::new(title).strong())
         .id_salt(("settings-part", title))
-        .default_open(true)
+        .default_open(open)
+        .open(crate::find::unfold(ui, title))
         .show_unindented(ui, body);
     if !tip.is_empty() {
         part.header_response.on_hover_text(tip);

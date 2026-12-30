@@ -12,6 +12,7 @@ mod doubles_ui;
 mod downloads_ui;
 mod dupes_ui;
 mod editions_ui;
+mod find;
 mod fonts;
 mod gpu;
 mod help;
@@ -85,7 +86,8 @@ pub struct Args {
     pub whats_new: Option<String>,
     /// With `screenshot`: click at this point (logical pixels) once the window has settled.
     pub click: Option<(f32, f32)>,
-    /// With `screenshot`: press this key (egui's name: "Escape", "ArrowRight") once the window has settled.
+    /// With `screenshot`: press this key (egui's name: "Escape", "ArrowRight") once the window
+    /// has settled. Several one after another with commas; one starting with "=" types what follows.
     pub press: Option<String>,
     /// With `click`: "shift" or "ctrl" held for it.
     pub click_mod: String,
@@ -613,9 +615,18 @@ pub struct App {
     pub reveal_center: bool,
     /// A gallery to select and reveal once the list being loaded arrives (it may have moved).
     pub reveal_gid: Option<i64>,
+    /// The gallery to keep in sight when galleries came or went around it: its number, and
+    /// its place in the list as last drawn (library::keep_in_sight).
+    pub hold: Option<(i64, usize)>,
+    /// The part of the library's list on screen when last drawn: its top and bottom.
+    pub list_seen: (f32, f32),
+    /// What the list shown was read for.
+    pub listed_for: Option<(query::ListSpec, pandeh_core::meta::TitleParts)>,
     pub grid_stats: library::GridStats,
 
     pub scan: Option<Arc<scan::ScanProgress>>,
+    /// The running scan is one PandEH started by itself.
+    pub scan_by_itself: bool,
     pub last_scan: Option<scan::ScanReport>,
     pub last_list_refresh: Instant,
     pub status: Option<String>,
@@ -698,7 +709,7 @@ pub struct App {
     pub pause_at_end: bool,
     /// Next, previous, Random and Shuffle pass over galleries in the delete queue.
     pub skip_marked: bool,
-    /// Problem reports and copied logs leave out gallery data (names, links, folders).
+    /// Problem reports and copied logs have labels for gallery data (names, links, folders).
     pub scrub_reports: bool,
     /// Marked for deletion while open in the reader: going back still stops there.
     pub marked_reading: HashSet<i64>,
@@ -818,8 +829,12 @@ impl App {
             reveal: None,
             reveal_center: false,
             reveal_gid: None,
+            hold: None,
+            list_seen: (0.0, 0.0),
+            listed_for: None,
             grid_stats: library::GridStats::default(),
             scan: None,
+            scan_by_itself: false,
             last_scan: None,
             last_list_refresh: Instant::now(),
             status: None,
@@ -1150,11 +1165,11 @@ impl App {
             app.selected = Some(0);
         }
         if !app.args.no_scan && !app.roots.is_empty() {
-            app.start_scan(&ctx, false);
+            app.scan_by_itself(&ctx);
         } else if app.rbench.is_none() {
             app.refresh_doubles();
             app.load_saved_dupes();
-            app.queue_background_covers();
+            app.queue_background_covers(None);
         }
         Ok(app)
     }
@@ -1218,10 +1233,35 @@ impl App {
         });
     }
 
-    pub fn start_scan(&mut self, ctx: &egui::Context, force: bool) {
-        if self.scan.is_some() {
-            return;
+    /// `start_scan` without being asked to: the status bar leaves it to its Background state.
+    pub fn scan_by_itself(&mut self, ctx: &egui::Context) {
+        if self.scan.is_none() {
+            self.start_scan(ctx, false);
+            self.scan_by_itself = true;
         }
+    }
+
+    /// Look through all library folders for what is new or changed.
+    pub fn start_scan(&mut self, ctx: &egui::Context, force: bool) {
+        if self.scan.is_none() {
+            // It sees everything there is by now.
+            self.bulk.forget_touched();
+            self.scan_by_itself = false;
+            self.run_scan(ctx, force, Vec::new());
+        }
+    }
+
+    /// Take in these files, just saved by downloads, without looking at anything else. Where
+    /// that can't tell what they are, the whole library is looked through after all.
+    pub fn start_scan_of(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) {
+        if self.scan.is_none() {
+            self.bulk.taking_in(&files);
+            self.scan_by_itself = true;
+            self.run_scan(ctx, false, files);
+        }
+    }
+
+    fn run_scan(&mut self, ctx: &egui::Context, force: bool, files: Vec<PathBuf>) {
         let progress = Arc::new(scan::ScanProgress::default());
         progress.running.store(true, Ordering::Relaxed);
         self.scan = Some(progress.clone());
@@ -1229,10 +1269,26 @@ impl App {
         std::thread::Builder::new()
             .name("scan".into())
             .spawn(move || {
-                let _running = pandeh_core::log::begin("scan", if force { "Rescanning everything" } else { "Scanning the library" });
+                let what = match (files.len(), force) {
+                    (0, true) => "Rescanning everything".to_string(),
+                    (0, false) => "Scanning the library".to_string(),
+                    (1, _) => "Taking in 1 download".to_string(),
+                    (n, _) => format!("Taking in {n} downloads"),
+                };
+                let running = pandeh_core::log::begin("scan", what);
                 let result = db::open(&db_path)
                     .and_then(|mut conn| {
-                        let report = scan::scan_all(&mut conn, &scan::ScanOptions { force, ..Default::default() }, &progress)?;
+                        let alone = if files.is_empty() { None } else { scan::scan_files(&conn, &files, &progress)? };
+                        let report = match alone {
+                            Some(report) => report,
+                            None => {
+                                if !files.is_empty() {
+                                    running.set("Scanning the library");
+                                    pandeh_core::log::info("scan", "Scanning the library: one download is not clearly a new gallery on its own");
+                                }
+                                scan::scan_all(&mut conn, &scan::ScanOptions { force, ..Default::default() }, &progress)?
+                            }
+                        };
                         // Galleries from a setup import, found by this scan.
                         match pandeh_core::export::apply_waiting(&mut conn) {
                             Ok(0) => {}
@@ -1249,8 +1305,12 @@ impl App {
             .expect("spawning scan thread");
     }
 
-    /// Generate covers for every gallery that has none yet, at low priority.
-    pub fn queue_background_covers(&self) {
+    /// Generate covers for every gallery that has none yet, at low priority; or for these
+    /// alone, after the ones already waiting.
+    pub fn queue_background_covers(&self, only: Option<HashSet<i64>>) {
+        if only.as_ref().is_some_and(HashSet::is_empty) {
+            return;
+        }
         let thumbs = self.thumbs.clone();
         let roots: HashMap<i64, PathBuf> = self
             .roots
@@ -1260,11 +1320,17 @@ impl App {
         let tx = self.events_tx.clone();
         self.worker.run(move |conn| {
             // Which roots can be reached right now? (Local index and thumbnails work regardless.)
-            let offline: HashSet<i64> = roots.iter().filter(|(_, p)| !p.is_dir()).map(|(id, _)| *id).collect();
-            let _ = tx.send(Event::Offline(offline.clone()));
+            // (Not asked for a download just saved there.)
+            let offline: HashSet<i64> = match &only {
+                Some(_) => HashSet::new(),
+                None => roots.iter().filter(|(_, p)| !p.is_dir()).map(|(id, _)| *id).collect(),
+            };
+            if only.is_none() {
+                let _ = tx.send(Event::Offline(offline.clone()));
+            }
             // One pass over the thumbnail folder instead of a probe per gallery.
             let mut have: HashSet<std::ffi::OsString> = HashSet::new();
-            if let Ok(shards) = std::fs::read_dir(thumbs.dir()) {
+            if let (None, Ok(shards)) = (&only, std::fs::read_dir(thumbs.dir())) {
                 for shard in shards.flatten() {
                     if let Ok(files) = std::fs::read_dir(shard.path()) {
                         have.extend(files.flatten().map(|f| f.file_name()));
@@ -1294,12 +1360,15 @@ impl App {
             let Ok(rows) = rows else { return };
             let mut reqs = Vec::new();
             for (id, page, fingerprint, root_id, path, kind, filename, size, mtime) in rows.flatten() {
+                if only.as_ref().is_some_and(|o| !o.contains(&id)) {
+                    continue;
+                }
                 let Some(root) = roots.get(&root_id) else { continue };
                 if offline.contains(&root_id) {
                     continue;
                 }
                 let file = pandeh_core::thumbs::thumb_path(thumbs.dir(), &fingerprint, page, size, mtime);
-                if file.file_name().is_some_and(|n| have.contains(n)) {
+                if file.file_name().is_some_and(|n| have.contains(n)) || (only.is_some() && file.exists()) {
                     continue;
                 }
                 reqs.push(ThumbRequest {
@@ -1311,7 +1380,9 @@ impl App {
                     order: 0,
                 });
             }
-            thumbs.clear_background();
+            if only.is_none() {
+                thumbs.clear_background();
+            }
             thumbs.enqueue_background(reqs);
         });
     }
@@ -1375,6 +1446,7 @@ impl App {
                         let old_rows = std::mem::replace(&mut self.rows, rows);
                         self.rows_version += 1;
                         let old = std::mem::replace(&mut self.ids, ids);
+                        self.hold_place(&old);
                         self.keep_open_listed(&old, &old_rows);
                         let was = self.selected.and_then(|i| old.get(i).map(|id| (i, *id)));
                         self.selected =
@@ -1431,6 +1503,9 @@ impl App {
                     self.sort_dupe_lists();
                     // Looked at again now, with what the search found.
                     self.doubles.auto_versions_at = None;
+                    if let Some(ids) = self.doubles.go_to.take() {
+                        self.go_to_undone(ctx, &ids);
+                    }
                     if let Some(i) = self.args.versions_compare.take() {
                         self.open_version(ctx, i);
                     }
@@ -1497,7 +1572,12 @@ impl App {
                 Event::SetupImported(result) => self.setup_imported(ctx, result),
                 Event::LookupSignedIn(msg) => {
                     self.lookup.has_session.clear();
-                    self.tools.message = Some(msg);
+                    // From the Lookup view's sidebar, no window is open to say it in.
+                    if self.lookup.open && !self.tools.open && !self.tools.settings_open {
+                        self.status = Some(msg);
+                    } else {
+                        self.tools.message = Some(msg);
+                    }
                 }
                 Event::ScanDone(result) => {
                     self.scan = None;
@@ -1505,7 +1585,27 @@ impl App {
                     // Statistics count what the scan found.
                     self.tools.stats_stale = true;
                     self.failed.clear();
+                    // Only the downloads it was for were looked at: what is done after looking
+                    // through everything can wait for that.
+                    let only: Option<HashSet<i64>> = result
+                        .as_ref()
+                        .ok()
+                        .filter(|r| r.files_only)
+                        .map(|r| r.new.iter().chain(&r.changed).copied().collect());
+                    self.bulk.scanned(only.is_some());
                     match result {
+                        Ok(report) if report.files_only => {
+                            self.forget_pages(&report.changed);
+                            pandeh_core::log::info(
+                                "scan",
+                                format!(
+                                    "Downloads taken in, in {:.1} s: {} new, {} updated",
+                                    report.elapsed.as_secs_f32(),
+                                    report.added,
+                                    report.updated
+                                ),
+                            );
+                        }
                         Ok(report) => {
                             self.forget_pages(&report.changed);
                             let r = &report;
@@ -1519,11 +1619,20 @@ impl App {
                                     r.roots_offline.join(", ")
                                 ));
                             }
-                            pandeh_core::log::info("scan", line);
+                            pandeh_core::log::info("scan", line.clone());
                             for e in r.errors.iter().take(50) {
                                 pandeh_core::log::warn("scan", e.clone());
                             }
-                            self.status = None;
+                            if !self.scan_by_itself {
+                                self.status = None;
+                                self.activity.say(line);
+                            } else if self
+                                .status
+                                .as_ref()
+                                .is_some_and(|s| s.starts_with("Scan failed"))
+                            {
+                                self.status = None;
+                            }
                             self.last_scan = Some(report);
                         }
                         Err(e) => {
@@ -1538,15 +1647,20 @@ impl App {
                         self.cards.clear();
                     }
                     self.link_finished_downloads();
-                    self.doubles_after_scan();
+                    if only.is_some() {
+                        self.refresh_doubles();
+                    } else {
+                        self.doubles_after_scan();
+                    }
                     self.load_saved_dupes();
                     self.ai_changed();
                     self.keep_inbox_prefetched(ctx);
                     if std::mem::take(&mut self.downloads.rescan) {
-                        self.start_scan(ctx, false);
+                        self.scan_by_itself(ctx);
                     }
+                    self.take_in_arrived(ctx);
                     if self.rbench.is_none() {
-                        self.queue_background_covers();
+                        self.queue_background_covers(only);
                     }
                 }
             }
@@ -1596,22 +1710,40 @@ impl App {
 }
 
 impl eframe::App for App {
-    /// Screenshots with `--click`: the pointer moves there on frame 30, presses on 31 and
-    /// lets go on 32 (frames counted from the start; the window has settled by then).
+    /// Screenshots with `--press` and `--click`: the key on frame 30 (more of them every third
+    /// one after), then the pointer moves there on 40, presses on 41 and lets go on 42 (frames
+    /// counted from the start; the window has settled by then, and shows what the key did).
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
-        if let (Some(name), true, 30) = (
-            self.args.press.as_deref(),
-            self.args.screenshot.is_some(),
-            self.frame,
-        ) {
-            if let Some(key) = egui::Key::from_name(name) {
+        let press = self.args.press.as_deref();
+        let nth = self.frame.checked_sub(30).filter(|n| n % 3 == 0);
+        // Ctrl held for one of them is let go on the frame after it.
+        if let (Some(keys), Some(n)) = (press, self.frame.checked_sub(31).filter(|n| n % 3 == 0)) {
+            let before = keys.split(',').nth(n as usize / 3).unwrap_or_default();
+            if before.starts_with("Ctrl+") {
+                raw.events
+                    .push(egui::Event::ModifiersChanged(Default::default()));
+            }
+        }
+        if let (Some(keys), true, Some(n)) = (press, self.args.screenshot.is_some(), nth) {
+            let step = keys.split(',').nth(n as usize / 3).unwrap_or_default();
+            if let Some(text) = step.strip_prefix('=') {
+                raw.events.push(egui::Event::Text(text.into()));
+            } else if let Some(key) =
+                egui::Key::from_name(step.strip_prefix("Ctrl+").unwrap_or(step))
+            {
+                let modifiers = if step.starts_with("Ctrl+") {
+                    egui::Modifiers::CTRL | egui::Modifiers::COMMAND
+                } else {
+                    Default::default()
+                };
+                raw.events.push(egui::Event::ModifiersChanged(modifiers));
                 for pressed in [true, false] {
                     raw.events.push(egui::Event::Key {
                         key,
                         physical_key: None,
                         pressed,
                         repeat: false,
-                        modifiers: Default::default(),
+                        modifiers,
                     });
                 }
             }
@@ -1621,15 +1753,15 @@ impl eframe::App for App {
         };
         let pos = egui::pos2(x, y);
         match self.frame {
-            30 => raw.events.push(egui::Event::PointerMoved(pos)),
-            31 | 32 => {
+            40 => raw.events.push(egui::Event::PointerMoved(pos)),
+            41 | 42 => {
                 let modifiers = egui::Modifiers {
                     shift: self.args.click_mod == "shift",
                     ctrl: self.args.click_mod == "ctrl",
                     command: self.args.click_mod == "ctrl",
                     ..Default::default()
                 };
-                if self.frame == 31 {
+                if self.frame == 41 {
                     raw.events.push(egui::Event::ModifiersChanged(modifiers));
                 }
                 raw.events.push(egui::Event::PointerButton {
@@ -1639,11 +1771,11 @@ impl eframe::App for App {
                     } else {
                         egui::PointerButton::Primary
                     },
-                    pressed: self.frame == 31,
+                    pressed: self.frame == 41,
                     modifiers,
                 });
             }
-            33 => raw
+            43 => raw
                 .events
                 .push(egui::Event::ModifiersChanged(Default::default())),
             _ => {}
@@ -1725,6 +1857,7 @@ impl eframe::App for App {
             updates::window(self, &ctx);
             tools::window(self, &ctx);
             tools::delete_window(self, &ctx);
+            tools::undo_window(self, &ctx);
             tools::pack_choice_window(self, &ctx);
             tools::remove_data_window(self, &ctx);
             library::roots_dialog(self, &ctx);
@@ -1750,6 +1883,7 @@ impl eframe::App for App {
             listview::tag_highlights(self, &ctx);
             tools::window(self, &ctx);
             tools::delete_window(self, &ctx);
+            tools::undo_window(self, &ctx);
             tools::pack_choice_window(self, &ctx);
             tools::remove_data_window(self, &ctx);
             keys::shortcuts_window(self, &ctx);
@@ -1758,6 +1892,10 @@ impl eframe::App for App {
             self.poll_watcher(&ctx);
             library::roots_dialog(self, &ctx);
             wizard::window(self, &ctx);
+            // In every view (the reader has its own keys).
+            if !self.org.typing && self.bindings.pressed(&ctx, keys::Action::Undo) {
+                self.undo_last(&ctx);
+            }
             self.back_to_origin();
             self.escape_to_library(&ctx);
             if self.downloads.open {

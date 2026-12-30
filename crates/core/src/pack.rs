@@ -265,6 +265,7 @@ pub fn pack_as(root: &Path, rel: &str, ext: &str) -> Result<String> {
 }
 
 fn pack_with(root: &Path, rel: &str, ext: &str, control: Option<&Control>) -> Result<String> {
+    let _on = crate::log::on_file(rel);
     let folder = abs_path(root, rel);
     let date = std::fs::metadata(&folder).and_then(|m| m.modified()).ok();
     let mut files: Vec<(String, PathBuf)> = Vec::new();

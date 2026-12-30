@@ -41,7 +41,7 @@ const TRIED: &str = "newer_auto:";
 const COMPARED: &str = "newer_pages:";
 
 pub const DAY_MS: i64 = 86_400_000;
-/// An image download the image limit stopped is carried on after this long.
+/// An image download the site's image limit stopped is carried on after this long.
 const LIMIT_REST_MS: i64 = DAY_MS / 2;
 /// Only free ones: after this many in a row that weren't, the free amount is taken to be
 /// used up, and it rests. One that wasn't free is looked at again a day later.
@@ -464,6 +464,14 @@ fn busy(
                     "An archive that was paid for didn't download: retry or remove {name} in Downloads"
                 ));
             }
+            // At the share of the image limit set in Downloads: that goes on by itself.
+            "paused" if download::is_rest(&error) => {
+                let until = download::rest_until(conn).unwrap_or(now_ms);
+                *images = Some((
+                    until.max(now_ms + 30_000),
+                    "Resting: the share of the image limit set in Downloads is used".into(),
+                ));
+            }
             "paused" => return wait(format!("{name} is paused in Downloads")),
             _ => return wait(format!("Downloading {name}")),
         }
@@ -596,16 +604,17 @@ impl Ask<'_> {
             gone.set(status == 404 || status == 410);
             match status {
                 200 => Ok(page),
-                404 | 410 => Err(Stop::Fail("its page is gone".into())),
+                404 | 410 => Err(Stop::Fail(download::PAGE_GONE.into())),
                 s => Err(Stop::Retry(format!("the site answered HTTP {s}"))),
             }
         };
         let list = |u: &str| {
             (self.pause)();
-            download::page_list(u, &get, &|| {
+            download::page_list_either(u, has("igneous"), &get, &|| {
                 (self.pause)();
                 Ok(())
             })
+            .map(|(_, l)| l)
         };
         let originals = originals(conn);
         let on = || get_setting(conn, ON).is_some_and(|v| v == "1");
@@ -633,7 +642,7 @@ impl Ask<'_> {
                 mark(conn, w.newest, "gone", now_ms, 0)?;
                 Ok(Step::Skipped(format!("{name} is no longer on the site")))
             }
-            Err(Stop::Fail(why) | Stop::Follow(why)) => {
+            Err(Stop::Fail(why) | Stop::Follow(why) | Stop::Rest(why)) => {
                 mark(conn, w.newest, "gone", now_ms, 0)?;
                 stop(conn, format!("{name}: {why}"))
             }
@@ -1048,14 +1057,24 @@ impl Job<'_> {
                 format!("Could not reach the site: {e:#}"),
             )
         };
-        (self.pause)();
-        let (status, page) = match self.site.page(&self.sent.url, cookie) {
-            Ok(p) => p,
-            Err(e) => return Ok(offline(e)),
+        let mut url = self.sent.url.clone();
+        let (status, page) = loop {
+            (self.pause)();
+            let (status, page) = match self.site.page(&url, cookie) {
+                Ok(p) => p,
+                Err(e) => return Ok(offline(e)),
+            };
+            if let Some(why) = download::refused(&page, self.now_ms) {
+                return stop(conn, why);
+            }
+            // Not on E-Hentai (any more): ExHentai may still have it.
+            let there = ehentai::on_exhentai(&url)
+                .filter(|_| cookie.is_some_and(|c| c.contains("igneous")));
+            match there {
+                Some(there) if status == 404 || status == 410 => url = there,
+                _ => break (status, page),
+            }
         };
-        if let Some(why) = download::refused(&page, self.now_ms) {
-            return stop(conn, why);
-        }
         if status == 404 || status == 410 {
             mark(conn, self.gid, "gone", self.now_ms, 0)?;
             return Ok(Step::Skipped(format!("{name} is no longer on the site")));
@@ -1067,7 +1086,7 @@ impl Job<'_> {
                 format!("{name}: {what}: \"{}\"", ehentai::page_text(page, 160)),
             )
         };
-        let host = self.sent.url.split('/').nth(2).unwrap_or("");
+        let host = url.split('/').nth(2).unwrap_or("");
         let Some(archiver) = ehentai::archiver_url(&page, host, self.gid) else {
             return odd("its page has no Archive Download", &page);
         };

@@ -25,6 +25,9 @@ pub struct DoublesUi {
     pub(crate) selected: Option<i64>,
     /// Scroll the chosen row into view once (after a library marker was clicked).
     pub(crate) scroll_to: bool,
+    /// Galleries of a change just undone: their group or pair is chosen once the lists,
+    /// being read again, have it back.
+    pub(crate) go_to: Option<Vec<i64>>,
     /// Opened from AI check for a group's compare: closing the compare (Esc, or deciding
     /// the group) goes back there, as does the view's Back button.
     pub(crate) back_to_ai: bool,
@@ -285,7 +288,7 @@ impl App {
         if self.scan.is_some() {
             self.downloads.rescan = true;
         } else {
-            self.start_scan(ctx, false);
+            self.scan_by_itself(ctx);
         }
     }
 
@@ -391,6 +394,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
 
     crate::library::side_or_bottom(ui.ctx(), "doubles_details", 380.0).show(ui, |ui| {
         egui::ScrollArea::vertical()
+            .id_salt("doubles-details")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 match rows
@@ -532,7 +536,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
         app.doubles.picked.retain(|k| keys.contains(k));
         let mut menu: Option<(RowMenu, Vec<i64>)> = None;
         let at = rows.iter().position(|r| app.doubles.selected == Some(r.gallery_id)).unwrap_or(0);
-        let area = crate::dupes_ui::scroll_to_row(app, ui, egui::ScrollArea::vertical().auto_shrink([false, false]), ROW_H, at);
+        let area = crate::dupes_ui::scroll_to_row(app, ui, egui::ScrollArea::vertical().id_salt("doubles-list").auto_shrink([false, false]), ROW_H, at);
         area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
             for (at, r) in rows.iter().enumerate().skip(range.start).take(range.len()) {
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, ROW_H), egui::Sense::click());
@@ -1036,6 +1040,7 @@ fn pages_compare(app: &mut App, ui: &mut egui::Ui, r: &Doubled) {
     let rows = pages.len().div_ceil(per_row);
     let accent = ui.visuals().selection.stroke.color;
     egui::ScrollArea::vertical()
+        .id_salt(("doubles-pages", r.gallery_id))
         .auto_shrink([false, false])
         .show_rows(ui, cell.y, rows, |ui, range| {
             for row in range {

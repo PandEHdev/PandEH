@@ -110,7 +110,11 @@ pub struct ScanReport {
     /// Galleries whose page list was rewritten (changed contents, or moved): anything
     /// kept in memory by (gallery, page number) for them is out of date.
     pub changed: Vec<i64>,
+    /// Galleries new in the library.
+    pub new: Vec<i64>,
     pub cancelled: bool,
+    /// Only the files it was given were looked at (see `scan_files`), not the library.
+    pub files_only: bool,
     pub elapsed: Duration,
 }
 
@@ -326,6 +330,7 @@ fn worker(ctx: WorkerCtx) {
         match job {
             Job::Stop => break,
             Job::Dir { rel, mtime } => {
+                let _on = crate::log::on_file(&rel);
                 if !cancelled {
                     match list_dir(&ctx, &rel, mtime) {
                         Ok(l) => {
@@ -342,6 +347,7 @@ fn worker(ctx: WorkerCtx) {
                 }
             }
             Job::Archive { rel, size, mtime } => {
+                let _on = crate::log::on_file(&rel);
                 if !cancelled {
                     match read_archive(&ctx, &rel, size, mtime) {
                         Ok(Some(f)) => {
@@ -623,6 +629,7 @@ impl Writer<'_> {
         self.write_pages(id, &f.pages)?;
         crate::meta::apply_import(self.conn, id, &folder_name, &f.sidecars, false)?;
         self.seen.insert(id);
+        self.report.new.push(id);
         self.report.added += 1;
         self.progress.added.fetch_add(1, Ordering::Relaxed);
         Ok(id)
@@ -700,6 +707,7 @@ impl Writer<'_> {
     }
 
     fn found(&mut self, known: &Known, f: Found) -> Result<()> {
+        let _on = crate::log::on_file(&f.rel);
         self.report.galleries_seen += 1;
         self.progress.galleries_seen.fetch_add(1, Ordering::Relaxed);
         if let Some(g) = known.gal.get(&f.rel) {
@@ -755,43 +763,8 @@ pub fn repacked(conn: &Connection, id: i64, root: &Path, rel: &str) -> Result<()
     let root_id = conn.query_row("SELECT root_id FROM galleries WHERE id=?1", [id], |r| {
         r.get(0)
     })?;
-    let abs = abs_path(root, rel);
-    let md = std::fs::metadata(&abs)?;
-    let mtime = mtime_ns(md.modified());
     let progress = Arc::new(ScanProgress::default());
-    // Read by the scan's own code; whatever it would queue for later goes nowhere.
-    let (jobs_tx, jobs_rx) = chan::unbounded();
-    let (out, _out_rx) = chan::unbounded();
-    let ctx = WorkerCtx {
-        root_id,
-        root_path: root.to_path_buf(),
-        known: Default::default(),
-        force: true,
-        trust_listing: crate::platform::is_network_path(root),
-        nested_roots: Default::default(),
-        unfinished: Default::default(),
-        jobs_tx,
-        jobs_rx,
-        out,
-        pending: Default::default(),
-        progress: progress.clone(),
-    };
-    let f = if md.is_dir() {
-        let l = list_dir(&ctx, rel, mtime)?;
-        Found {
-            root_id,
-            rel: l.rel,
-            kind: KIND_FOLDER,
-            mtime,
-            size: l.pages.iter().map(|p| p.size).sum(),
-            fp: fingerprint(l.pages.iter().map(|p| (p.name.as_str(), p.size))),
-            pages: l.pages,
-            sidecars: l.sidecars,
-        }
-    } else {
-        read_archive(&ctx, rel, md.len() as i64, mtime)?
-            .ok_or_else(|| anyhow::anyhow!("no pages in {rel}"))?
-    };
+    let (f, _) = read_one(root_id, root, rel, &progress)?;
     if f.pages.is_empty() {
         anyhow::bail!("no pages in {rel}");
     }
@@ -828,6 +801,145 @@ pub fn repacked(conn: &Connection, id: i64, root: &Path, rel: &str) -> Result<()
     )?;
     tx.commit()?;
     Ok(())
+}
+
+/// The gallery at `rel` as it is on disk, read by the scan's own code, and how many folders
+/// are in it (none for an archive).
+fn read_one(
+    root_id: i64,
+    root: &Path,
+    rel: &str,
+    progress: &Arc<ScanProgress>,
+) -> Result<(Found, i64)> {
+    let md = std::fs::metadata(abs_path(root, rel))?;
+    let mtime = mtime_ns(md.modified());
+    // Whatever it would queue for later goes nowhere.
+    let (jobs_tx, jobs_rx) = chan::unbounded();
+    let (out, _out_rx) = chan::unbounded();
+    let ctx = WorkerCtx {
+        root_id,
+        root_path: root.to_path_buf(),
+        known: Default::default(),
+        force: true,
+        trust_listing: crate::platform::is_network_path(root),
+        nested_roots: Default::default(),
+        unfinished: Default::default(),
+        jobs_tx,
+        jobs_rx,
+        out,
+        pending: Default::default(),
+        progress: progress.clone(),
+    };
+    if !md.is_dir() {
+        let f = read_archive(&ctx, rel, md.len() as i64, mtime)?
+            .ok_or_else(|| anyhow::anyhow!("no pages in {rel}"))?;
+        return Ok((f, 0));
+    }
+    let l = list_dir(&ctx, rel, mtime)?;
+    let f = Found {
+        root_id,
+        rel: l.rel,
+        kind: KIND_FOLDER,
+        mtime,
+        size: l.pages.iter().map(|p| p.size).sum(),
+        fp: fingerprint(l.pages.iter().map(|p| (p.name.as_str(), p.size))),
+        pages: l.pages,
+        sidecars: l.sidecars,
+    };
+    Ok((f, l.subdir_count))
+}
+
+/// Where a file or folder is in the library: its root's number and folder, and its path in
+/// there, spelled as on disk. `None` when that can't be told for sure.
+fn place_in(roots: &[crate::db::Root], file: &Path) -> Option<(i64, PathBuf, String)> {
+    let shown = file.to_string_lossy();
+    // An inbox may lie in the library's folder: the innermost one it is in.
+    let root = roots
+        .iter()
+        .filter(|r| nested_rel(&r.path, &shown).is_some())
+        .max_by_key(|r| r.path.len())?;
+    // Both spelled out in full, as the listing of a whole scan would have them.
+    let (top, full) = (Path::new(&root.path), std::fs::canonicalize(file).ok()?);
+    let rel = full
+        .strip_prefix(std::fs::canonicalize(top).ok()?)
+        .ok()?
+        .to_str()?
+        .replace('\\', "/");
+    let seen = !rel.is_empty() && !rel.split('/').any(|p| p.starts_with('.'));
+    seen.then(|| (root.id, top.to_path_buf(), rel))
+}
+
+/// Take in galleries that were just saved to the library (finished downloads), looking at
+/// nothing else: a scan of everything lists every folder of a large library to find the one
+/// file that is already known. `None` when only such a scan can tell what they are: one is not
+/// (or no longer) where it was saved, holds folders of its own, or has the contents of a
+/// gallery already here, which may have moved. What could be taken in has been, then.
+pub fn scan_files(
+    conn: &Connection,
+    files: &[PathBuf],
+    progress: &Arc<ScanProgress>,
+) -> Result<Option<ScanReport>> {
+    let start = Instant::now();
+    let result = scan_files_inner(conn, files, progress);
+    if result.is_err() && !conn.is_autocommit() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    Ok(result?.map(|mut report| {
+        report.elapsed = start.elapsed();
+        report
+    }))
+}
+
+fn scan_files_inner(
+    conn: &Connection,
+    files: &[PathBuf],
+    progress: &Arc<ScanProgress>,
+) -> Result<Option<ScanReport>> {
+    let roots = crate::db::list_roots(conn)?;
+    let mut found: Vec<(Found, i64)> = Vec::new();
+    let mut sure = true;
+    for file in files {
+        let _on = crate::log::on_file(&file.to_string_lossy());
+        let one = place_in(&roots, file)
+            .and_then(|(id, root, rel)| read_one(id, &root, &rel, progress).ok())
+            .filter(|(f, folders)| *folders == 0 && !f.pages.is_empty());
+        match one {
+            Some(one) => found.push(one),
+            None => sure = false,
+        }
+    }
+    let mut report = ScanReport {
+        files_only: true,
+        ..Default::default()
+    };
+    let mut deferred = Vec::new();
+    let mut w = Writer {
+        conn,
+        progress,
+        report: &mut report,
+        seen: &mut HashSet::new(),
+        deferred: &mut deferred,
+        in_tx: false,
+        tx_ops: 0,
+        tx_started: Instant::now(),
+    };
+    for (f, _) in found {
+        let folder = (f.kind == KIND_FOLDER).then(|| (f.root_id, f.rel.clone(), f.mtime));
+        let undecided = w.deferred.len();
+        w.found(&Known::default(), f)?;
+        // Noted as the whole scan does, which then passes over the folder: so only once it
+        // is taken in.
+        if let Some((root_id, rel, mtime)) = folder.filter(|_| w.deferred.len() == undecided) {
+            w.op()?;
+            conn.prepare_cached(
+                "INSERT INTO dirs(root_id, path, mtime, subdirs) VALUES (?1, ?2, ?3, 0)
+                 ON CONFLICT(root_id, path) DO UPDATE SET mtime=excluded.mtime, subdirs=0",
+            )?
+            .execute(params![root_id, rel, mtime])?;
+        }
+    }
+    w.commit()?;
+    Ok((sure && deferred.is_empty()).then_some(report))
 }
 
 /// Scan every root. Runs on a background thread with its own connection.

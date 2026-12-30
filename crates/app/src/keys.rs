@@ -77,6 +77,8 @@ pub enum Action {
     MarkDelete,
     /// Leave it out of the library and the Dupe Checker, or show it again.
     HideGallery,
+    /// Take back the last change made by hand (Tools → Undo has them all).
+    Undo,
     Tools,
     /// Hide the window at once.
     Panic,
@@ -162,6 +164,7 @@ impl Action {
         Action::Shortcuts,
         Action::MarkDelete,
         Action::HideGallery,
+        Action::Undo,
         Action::Tools,
         Action::Panic,
         Action::ToggleBlur,
@@ -182,7 +185,7 @@ impl Action {
             | OpenDownloads | OpenDupeChecker | OpenSettings | Rescan | TagManager | SelectAll
             | ToggleSelect | EditTitle | CycleView => Scope::Library,
             Back | RandomGallery | ToggleShuffle | ToggleFavorite | TogglePlaylist | Rate(_)
-            | QuickTag | Help | Shortcuts | MarkDelete | HideGallery | Tools | Panic
+            | QuickTag | Help | Shortcuts | MarkDelete | HideGallery | Undo | Tools | Panic
             | ToggleBlur | FullNames | ToggleUnread | OpenFolder => Scope::Both,
             _ => Scope::Reader,
         }
@@ -244,6 +247,7 @@ impl Action {
             Shortcuts => "Keyboard shortcuts".into(),
             MarkDelete => "Mark for deletion".into(),
             HideGallery => "Hide / unhide the gallery".into(),
+            Undo => "Undo the last change".into(),
             Tools => "Tools window".into(),
             Panic => "Hide the window (panic key)".into(),
             ToggleBlur => "Blur thumbnails on/off".into(),
@@ -404,6 +408,50 @@ const fn ctrl_shift(key: Key, action: Action) -> Binding {
     }
 }
 
+/// A choice made by its key on the pages that decide something between galleries.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Choice {
+    /// 1–9, in the row above the letters or on the number pad: that one, counted from 1.
+    Nth(usize),
+    /// Q: none of them.
+    None,
+}
+
+/// The choice key pressed now. A key held down counts once: the next in the list, which
+/// takes the place of one decided, isn't decided by the same press.
+pub fn choice(i: &egui::InputState) -> Option<Choice> {
+    i.events.iter().find_map(|e| {
+        let egui::Event::Key {
+            key,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } = e
+        else {
+            return None;
+        };
+        if modifiers.any() {
+            return None;
+        }
+        const DIGITS: [Key; 9] = [
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+            Key::Num4,
+            Key::Num5,
+            Key::Num6,
+            Key::Num7,
+            Key::Num8,
+            Key::Num9,
+        ];
+        match DIGITS.iter().position(|d| d == key) {
+            Some(at) => Some(Choice::Nth(at + 1)),
+            None => (*key == Key::Q).then_some(Choice::None),
+        }
+    })
+}
+
 /// Quick jump: plain letters in the library jump to galleries, so the library's
 /// single-letter shortcuts move to Alt+letter (in the reader both work).
 static QUICK_JUMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -527,6 +575,7 @@ impl Default for Bindings {
                 numpad: false,
                 action: HideGallery,
             },
+            ctrl(Key::Z, Undo),
             b(Key::F9, Tools),
             b(Key::V, CycleView),
             b(Key::N, FullNames),

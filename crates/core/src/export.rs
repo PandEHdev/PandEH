@@ -288,9 +288,15 @@ pub fn export_library_for_to(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&doc)?)?;
-    std::fs::rename(&tmp, path)?;
+    let bytes = serde_json::to_vec_pretty(&doc)?;
+    let tmp = crate::platform::temp_beside(path);
+    let written = std::fs::write(&tmp, bytes)
+        .and_then(|()| crate::platform::sync_file(&tmp))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(n)
 }
 
@@ -582,6 +588,48 @@ pub fn import_library_from(conn: &mut Connection, path: &Path) -> Result<ImportR
     import_library(conn, &doc)
 }
 
+/// The automatic backup, if one is due: in `chosen`, the user's folder, or in `standard`, the
+/// data folder's own, when none is chosen or it can't be written (a share or drive that is
+/// away), so that there is always one. Returns what to say, if anything, and whether the user
+/// should know without asking.
+pub fn back_up(
+    conn: &Connection,
+    chosen: Option<&Path>,
+    standard: &Path,
+    every_days: i64,
+    keep: usize,
+) -> (Option<String>, bool) {
+    let saved = |p: PathBuf| format!("Backup saved: {}", p.display());
+    let Some(dir) = chosen else {
+        return match backup_if_due(conn, standard, every_days, keep) {
+            Ok(done) => (done.map(saved), false),
+            Err(e) => (Some(format!("The backup could not be saved: {e:#}")), true),
+        };
+    };
+    let why = match backup_if_due(conn, dir, every_days, keep) {
+        Ok(done) => return (done.map(saved), false),
+        Err(e) => format!(
+            "The backup could not be saved in {} ({e:#}).",
+            dir.display()
+        ),
+    };
+    match backup_if_due(conn, standard, every_days, keep) {
+        Ok(Some(p)) => (Some(format!("{why} Saved instead: {}", p.display())), true),
+        Ok(None) => (
+            Some(format!(
+                "{why} There is a recent one in {}.",
+                standard.display()
+            )),
+            false,
+        ),
+        Err(e) => (Some(format!("{why} Nor in the data folder: {e:#}")), true),
+    }
+}
+
+/// Days a backup's file name can hold (from 2024 on). The folder may be the user's own: a file of
+/// theirs called library-2026.json is no backup, and never cleared away as an old one.
+const FIRST_BACKUP_DAY: i64 = 19_723;
+
 /// Scheduled backup: writes `library-<day>.json` into `dir` if the newest
 /// backup is older than `every_days`, and keeps the latest `keep` files.
 pub fn backup_if_due(
@@ -600,7 +648,8 @@ pub fn backup_if_due(
                         .strip_prefix("library-")?
                         .strip_suffix(".json")?
                         .parse()
-                        .ok()?;
+                        .ok()
+                        .filter(|d| (FIRST_BACKUP_DAY..=today).contains(d))?;
                     Some((day, e.path()))
                 })
                 .collect()

@@ -160,6 +160,9 @@ impl App {
     }
 }
 
+/// The userscript manager suggested, an open source one: its own site has it for every browser.
+const VIOLENTMONKEY: &str = "https://violentmonkey.github.io/";
+
 /// The section in Settings.
 pub fn settings(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
@@ -210,7 +213,7 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             // With several browsers installed, the user picks the one with the script manager.
             let browsers = app.companion.browsers.get_or_insert_with(crate::browsers::installed).clone();
-            let hint = "Opens the script in the browser; Tampermonkey or Violentmonkey offers to install it. The port and key are already in it.";
+            let hint = "Opens the script in the browser, where your userscript manager offers to install it. The port and key are already in it.";
             if browsers.len() > 1 {
                 ui.menu_button("Install Userscript", |ui| {
                     for (name, exe) in &browsers {
@@ -250,6 +253,13 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
             } else if ui.button("New key").on_hover_text(tip).clicked() {
                 app.companion.confirm_new_key = true;
             }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.weak("A userscript manager is required: try");
+            ui.hyperlink_to("Violentmonkey", VIOLENTMONKEY)
+                .on_hover_text(VIOLENTMONKEY);
+            ui.weak("or any other one of your choosing");
         });
     }
     if app.companion.enabled && app.companion.error.is_none() {

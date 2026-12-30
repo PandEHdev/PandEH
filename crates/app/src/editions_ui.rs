@@ -391,7 +391,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui, top: impl FnOnce(&mut App, &mut eg
         let text = ui.visuals().text_color();
         let weak = ui.visuals().weak_text_color();
         const ROW_H: f32 = 22.0;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW_H, list.len(), |ui, range| {
+        egui::ScrollArea::vertical().id_salt("editions-list").auto_shrink([false, false]).show_rows(ui, ROW_H, list.len(), |ui, range| {
             for i in range {
                 let o = &list[i];
                 let gid = o.gallery_id;

@@ -7,6 +7,8 @@ use pandeh_core::collections::{self, Collection};
 use pandeh_core::history;
 use pandeh_core::query::SortKey;
 use pandeh_core::tags::{self, Suggestion};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -49,12 +51,99 @@ pub struct BulkUi {
     bulk_remove: bool,
 
     watcher: Option<notify::RecommendedWatcher>,
-    watch_rx: Option<mpsc::Receiver<()>>,
-    /// When the watcher last reported a change that has not been scanned yet.
-    dirty_since: Option<Instant>,
+    /// What the watcher saw change (no paths: something, it can't say what).
+    watch_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
+    /// What it reported that has not been scanned yet.
+    touched: Touched,
+    /// Downloads taken in on their own, and when that was done: the watcher reports those too.
+    looked_at: Vec<(PathBuf, Option<Instant>)>,
     last_auto_scan: Option<Instant>,
     /// Minutes between fallback rescans (0 = off). Change notifications are unreliable on network shares.
     pub rescan_minutes: u64,
+}
+
+/// Changes in the library folders since the last look through them.
+#[derive(Default)]
+struct Touched {
+    paths: HashMap<PathBuf, Instant>,
+    /// Something changed that has no path here (see `Touched::MOST`).
+    more: bool,
+    last: Option<Instant>,
+}
+
+impl Touched {
+    /// Beyond this many paths it is a big change, whatever they are.
+    const MOST: usize = 2000;
+    /// A change this long after a download was taken in is another one: its file is only
+    /// reported a moment later than it happened.
+    const LATE: Duration = Duration::from_secs(2);
+
+    fn add(&mut self, paths: Vec<PathBuf>, now: Instant) {
+        self.more |= paths.is_empty() || self.paths.len() > Self::MOST;
+        self.last = Some(now);
+        if !self.more {
+            self.paths.extend(paths.into_iter().map(|p| (p, now)));
+        }
+    }
+
+    /// Leave out what is explained by the downloads taken in: their files, what is in them,
+    /// and the folder they are in (reported too, as its list of files changed).
+    fn without(&mut self, looked_at: &[(PathBuf, Option<Instant>)]) {
+        use pandeh_core::scan::is_inside;
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        for (file, done) in looked_at {
+            let Some(done) = done else { continue };
+            let folder = file.parent().map(text).unwrap_or_default();
+            let file = text(file);
+            self.paths.retain(|p, at| {
+                let p = text(p);
+                let its =
+                    is_inside(&file, &p) || (is_inside(&folder, &p) && is_inside(&p, &folder));
+                !(its && *at <= *done + Self::LATE)
+            });
+        }
+        if self.paths.is_empty() && !self.more {
+            self.last = None;
+        }
+    }
+}
+
+impl BulkUi {
+    fn drain_watcher(&mut self) {
+        if let Some(rx) = &self.watch_rx {
+            let now = Instant::now();
+            for paths in rx.try_iter() {
+                self.touched.add(paths, now);
+            }
+        }
+    }
+
+    /// A look through the whole library begins: whatever changed until now, it sees.
+    pub fn forget_touched(&mut self) {
+        self.drain_watcher();
+        self.touched = Touched::default();
+        self.looked_at.clear();
+    }
+
+    /// These downloads are about to be taken in on their own.
+    pub fn taking_in(&mut self, files: &[PathBuf]) {
+        // Those before are still reported for a moment.
+        self.looked_at
+            .retain(|x| x.1.is_none_or(|t| t.elapsed() < Duration::from_secs(60)));
+        self.looked_at
+            .extend(files.iter().map(|f| (f.clone(), None)));
+    }
+
+    /// A scan ended: of some downloads only, or of everything.
+    pub fn scanned(&mut self, files_only: bool) {
+        let now = Instant::now();
+        for (_, done) in &mut self.looked_at {
+            done.get_or_insert(now);
+        }
+        if !files_only {
+            self.last_auto_scan = Some(now);
+        }
+    }
 }
 
 impl App {
@@ -111,6 +200,10 @@ impl App {
         self.tags_changed_all();
         self.bulk.manager_rows = None;
         self.tools_invalidate();
+        // Duplicate groups go by tags too (language, "already uploaded").
+        if self.tools.dupes.is_some() {
+            self.load_saved_dupes();
+        }
         self.lookup_changed();
         self.ai_changed();
         self.bulk.collections = collections::list(&self.conn).unwrap_or_default();
@@ -316,8 +409,8 @@ impl App {
                         .iter()
                         .all(|p| pandeh_core::scan::only_temporary(&roots, p))
             };
-            if res.is_ok_and(|e| !e.kind.is_access() && !own(&e)) {
-                let _ = tx.send(());
+            if let Some(e) = res.ok().filter(|e| !e.kind.is_access() && !own(e)) {
+                let _ = tx.send(e.paths);
                 ctx.request_repaint_after(Duration::from_secs(3));
             }
         };
@@ -337,22 +430,18 @@ impl App {
 
     /// Start a scan when the watcher saw changes settle, or the fallback interval passed.
     pub fn poll_watcher(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.bulk.watch_rx {
-            if rx.try_iter().count() > 0 {
-                self.bulk.dirty_since = Some(Instant::now());
-            }
-        }
+        self.bulk.drain_watcher();
         if self.args.no_scan || self.roots.is_empty() {
             return;
         }
         if self.scan.is_some() {
-            self.bulk.last_auto_scan = Some(Instant::now());
             return;
         }
-        let settled = self
-            .bulk
-            .dirty_since
-            .is_some_and(|t| t.elapsed() >= Duration::from_secs(3));
+        if self.bulk.touched.last.is_some() {
+            self.bulk.touched.without(&self.bulk.looked_at);
+        }
+        let last = self.bulk.touched.last;
+        let settled = last.is_some_and(|t| t.elapsed() >= Duration::from_secs(3));
         let interval = Duration::from_secs(self.bulk.rescan_minutes * 60);
         let due = self.bulk.rescan_minutes > 0
             && self
@@ -362,10 +451,9 @@ impl App {
                 .elapsed()
                 >= interval;
         if settled || due {
-            self.bulk.dirty_since = None;
             self.bulk.last_auto_scan = Some(Instant::now());
-            self.start_scan(ctx, false);
-        } else if self.bulk.dirty_since.is_some() {
+            self.scan_by_itself(ctx);
+        } else if last.is_some() {
             ctx.request_repaint_after(Duration::from_secs(1));
         } else if self.bulk.rescan_minutes > 0 {
             // A slow heartbeat so the fallback rescan fires even when the app sits idle.
@@ -1257,5 +1345,48 @@ impl App {
                 |r| r.get::<_, i64>(0),
             )
             .is_ok_and(|n| n as usize == ids.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_watcher_says_nothing_new_about_a_download_just_taken_in() {
+        let inbox = PathBuf::from("lib").join("Unread");
+        let (file, folder) = (inbox.join("Paper Boats.zip"), inbox.join("Paper Lanterns"));
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let taken = [(file.clone(), Some(at(2))), (folder.clone(), Some(at(2)))];
+        let after = |changes: &[(&PathBuf, u64)], taken: &[(PathBuf, Option<Instant>)]| {
+            let mut t = Touched::default();
+            for (p, s) in changes {
+                t.add(vec![(*p).clone()], at(*s));
+            }
+            t.without(taken);
+            t.last.is_some()
+        };
+        let page = folder.join("001.jpg");
+        assert!(!after(
+            &[(&file, 1), (&inbox, 1), (&page, 1), (&folder, 3)],
+            &taken
+        ));
+        // Not taken in yet, changed again since, or something else beside them.
+        assert!(after(&[(&file, 1)], &[(file.clone(), None)]));
+        assert!(after(&[(&file, 9)], &taken));
+        assert!(after(&[(&file, 1), (&inbox.join("By Hand"), 1)], &taken));
+        assert!(after(&[(&PathBuf::from("lib"), 1)], &taken));
+        // Something, but the watcher can't say what; and very much at once.
+        let mut t = Touched::default();
+        t.add(Vec::new(), at(1));
+        t.without(&taken);
+        assert!(t.last.is_some());
+        let mut t = Touched::default();
+        for i in 0..=Touched::MOST + 1 {
+            t.add(vec![folder.join(i.to_string())], at(1));
+        }
+        t.without(&taken);
+        assert!(t.last.is_some() && t.paths.len() <= Touched::MOST + 1);
     }
 }

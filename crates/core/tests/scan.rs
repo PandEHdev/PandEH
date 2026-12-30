@@ -836,3 +836,134 @@ fn only_a_finished_download_starts_a_scan() {
     assert!(!own(&inner.join("Gallery")));
     assert!(!own(&base.join("elsewhere")));
 }
+
+/// The scan of a few files alone.
+fn run_files(conn: &Connection, files: &[std::path::PathBuf]) -> Option<scan::ScanReport> {
+    scan::scan_files(conn, files, &Arc::new(scan::ScanProgress::default())).unwrap()
+}
+
+fn zip_gallery(file: &Path, pages: &[(&str, usize)]) {
+    let mut z = zip::ZipWriter::new(fs::File::create(file).unwrap());
+    let o = zip::write::SimpleFileOptions::default();
+    for (name, size) in pages {
+        z.start_file(*name, o).unwrap();
+        z.write_all(&vec![7u8; *size]).unwrap();
+    }
+    z.finish().unwrap();
+}
+
+#[test]
+fn a_finished_download_is_taken_in_without_looking_at_the_rest() {
+    let (tmp, mut conn) = setup();
+    let inbox = tmp.path().join("inbox");
+    make_gallery(&inbox.join("Old One"), &[("001.jpg", 10)]);
+    assert_eq!(run(&mut conn).added, 1);
+    // Two arrive, an archive and a folder. Something else changed too, which is not its business.
+    let (archive, folder) = (inbox.join("Paper Boats.zip"), inbox.join("Paper Lanterns"));
+    zip_gallery(&archive, &[("001.jpg", 11), ("002.jpg", 12)]);
+    make_gallery(&folder, &[("001.jpg", 21), ("002.jpg", 22)]);
+    make_gallery(&inbox.join("By Hand"), &[("001.jpg", 31)]);
+    fs::remove_dir_all(inbox.join("Old One")).unwrap();
+    let r = run_files(&conn, &[archive.clone(), folder.clone()]).unwrap();
+    let ids = [
+        id_of(&conn, "Paper Boats.zip"),
+        id_of(&conn, "Paper Lanterns"),
+    ];
+    assert!(r.files_only);
+    assert_eq!((r.added, r.updated, r.missing), (2, 0, 0));
+    assert_eq!(r.new, ids);
+    // Looked at again: nothing new.
+    let r = run_files(&conn, std::slice::from_ref(&archive)).unwrap();
+    assert_eq!((r.added, r.updated, r.moved), (0, 0, 0));
+    // The whole scan finds what the other left alone, and has nothing to say to these two.
+    let r = run(&mut conn);
+    assert_eq!((r.added, r.updated, r.moved, r.missing), (1, 0, 0, 1));
+    assert_eq!(
+        [
+            id_of(&conn, "Paper Boats.zip"),
+            id_of(&conn, "Paper Lanterns")
+        ],
+        ids
+    );
+    // Saved over the one there: the same gallery with other pages.
+    zip_gallery(
+        &archive,
+        &[("001.jpg", 11), ("002.jpg", 12), ("003.jpg", 13)],
+    );
+    let r = run_files(&conn, &[archive]).unwrap();
+    assert_eq!((r.added, r.updated), (0, 1));
+    assert_eq!(r.changed, ids[..1]);
+}
+
+#[test]
+fn what_one_file_cannot_tell_is_left_to_a_whole_scan() {
+    let (tmp, mut conn) = setup();
+    let inbox = tmp.path().join("inbox");
+    make_gallery(
+        &inbox.join("Paper Boats"),
+        &[("001.jpg", 10), ("002.jpg", 11)],
+    );
+    run(&mut conn);
+    let id = id_of(&conn, "Paper Boats");
+    // The same contents under another name: moved there, or a copy? Only a look at both says.
+    fs::rename(inbox.join("Paper Boats"), inbox.join("Paper Boats 2")).unwrap();
+    assert!(run_files(&conn, &[inbox.join("Paper Boats 2")]).is_none());
+    assert_eq!(run(&mut conn).moved, 1);
+    assert_eq!(id_of(&conn, "Paper Boats 2"), id);
+    // Outside the library, gone again, not a gallery, holding other galleries, and hidden.
+    let outside = tmp.path().join("elsewhere");
+    make_gallery(&outside, &[("001.jpg", 40)]);
+    fs::write(inbox.join("cut short.zip"), b"PK").unwrap();
+    make_gallery(&inbox.join("Series"), &[("001.jpg", 50)]);
+    make_gallery(&inbox.join("Series").join("Part 1"), &[("001.jpg", 51)]);
+    make_gallery(&inbox.join(".hidden"), &[("001.jpg", 60)]);
+    for file in [
+        outside,
+        inbox.join("gone.zip"),
+        inbox.join("cut short.zip"),
+        inbox.join("Series"),
+        inbox.join(".hidden"),
+    ] {
+        assert!(
+            run_files(&conn, std::slice::from_ref(&file)).is_none(),
+            "{file:?}"
+        );
+    }
+    let n: i64 = conn
+        .query_row("SELECT COUNT(*) FROM galleries", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn a_file_in_an_inbox_inside_the_main_folder_belongs_to_the_inbox() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = tmp.path().join("Main");
+    let inbox = main.join("Unread");
+    fs::create_dir_all(&inbox).unwrap();
+    let mut conn = db::open(&tmp.path().join("index.db")).unwrap();
+    for (name, dir, role) in [
+        ("main", &main, db::RootRole::Library),
+        ("unread", &inbox, db::RootRole::Inbox),
+    ] {
+        db::add_root(&conn, name, dir.to_str().unwrap(), role).unwrap();
+    }
+    zip_gallery(&inbox.join("Paper Boats.zip"), &[("001.jpg", 10)]);
+    // The folder in another case, as a setting may have it, on Windows: as on disk all the same.
+    let named = if cfg!(windows) {
+        main.join("UNREAD").join("paper boats.ZIP")
+    } else {
+        inbox.join("Paper Boats.zip")
+    };
+    assert_eq!(run_files(&conn, &[named]).unwrap().added, 1);
+    let at: (String, String) = conn
+        .query_row(
+            "SELECT g.path, r.role FROM galleries g JOIN roots r ON r.id=g.root_id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(at, ("Paper Boats.zip".into(), "inbox".into()));
+    let r = run(&mut conn);
+    assert_eq!((r.added, r.updated, r.moved, r.missing), (0, 0, 0, 0));
+}

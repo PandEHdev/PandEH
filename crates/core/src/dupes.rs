@@ -80,8 +80,9 @@ pub struct Group {
     pub ids: Vec<i64>,
     /// Same fingerprint (every file with the same name and size) rather than similar covers.
     pub exact: bool,
-    /// How likely the group is one gallery kept twice, 0 to about 1.2: identical files
-    /// first, and a folder name ending in "(1)" raises it. The list is sorted by it.
+    /// How likely the group is one gallery kept twice, 0 to about 1.4: identical files
+    /// first, and a folder name ending in "(1)" or a copy the site has tagged "already
+    /// uploaded" raises it. The list is sorted by it.
     pub score: f64,
     /// What the score rests on, for the list ("covers alike", "same page count", and so on).
     pub reasons: Vec<String>,
@@ -172,12 +173,15 @@ pub struct Prefer {
     pub uncensored: bool,
     /// Some(true): colorized copies over black and white; Some(false): the other way.
     pub color: Option<bool>,
+    /// Copies the site hasn't tagged "already uploaded" over ones it has. Unlike the others,
+    /// it changes nothing about which copies are grouped.
+    pub first_upload: bool,
 }
 
 impl Prefer {
     pub const SETTING: &'static str = "dupe_prefer";
 
-    /// Kept as "lang=english;uncen=1;color=1" (color=0 prefers black and white).
+    /// Kept as "lang=english;uncen=1;color=1;first=1" (color=0 prefers black and white).
     pub fn parse(s: &str) -> Prefer {
         let mut p = Prefer::default();
         for part in s.split(';') {
@@ -185,6 +189,7 @@ impl Prefer {
                 Some(("lang", v)) => p.language = v.trim().to_lowercase(),
                 Some(("uncen", v)) => p.uncensored = v == "1",
                 Some(("color", v)) => p.color = Some(v == "1"),
+                Some(("first", v)) => p.first_upload = v == "1",
                 _ => {}
             }
         }
@@ -201,6 +206,9 @@ impl Prefer {
         }
         if let Some(c) = self.color {
             parts.push(format!("color={}", c as u8));
+        }
+        if self.first_upload {
+            parts.push("first=1".to_string());
         }
         parts.join(";")
     }
@@ -220,6 +228,11 @@ impl Prefer {
                 rules.push("keep a black and white copy over a colorized one".to_string())
             }
             None => {}
+        }
+        if self.first_upload {
+            rules.push(
+                "keep a copy the site has not tagged already uploaded over one it has".to_string(),
+            );
         }
         if rules.is_empty() {
             return String::new();
@@ -266,6 +279,8 @@ pub struct CopyFacts {
     pub id: i64,
     pub languages: Option<Vec<String>>,
     pub editions: Vec<&'static str>,
+    /// Tagged "already uploaded" by the site.
+    pub already_uploaded: bool,
     pub pages: i64,
     pub size: i64,
 }
@@ -294,6 +309,7 @@ pub fn copy_facts(conn: &Connection, ids: &[i64]) -> Result<Vec<CopyFacts>> {
             id,
             languages: language_list(langs),
             editions,
+            already_uploaded: already_uploaded(conn, id)?,
             pages,
             size,
         });
@@ -302,9 +318,10 @@ pub fn copy_facts(conn: &Connection, ids: &[i64]) -> Result<Vec<CopyFacts>> {
 }
 
 /// The copy the rules choose, and the rule that chose it ("English", "uncensored",
-/// "colorized", "black and white", "most pages", "biggest"). None when the two best tie.
+/// "colorized", "black and white", "not already uploaded", "most pages", "biggest"). None
+/// when the two best tie.
 pub fn preferred(copies: &[CopyFacts], p: &Prefer) -> Option<(i64, String)> {
-    let key = |c: &CopyFacts| -> [i64; 5] {
+    let key = |c: &CopyFacts| -> [i64; 6] {
         let lang = if p.language.is_empty() {
             0
         } else {
@@ -322,12 +339,13 @@ pub fn preferred(copies: &[CopyFacts], p: &Prefer) -> Option<(i64, String)> {
         let color = p
             .color
             .map_or(0, |want| (c.editions.contains(&"colorized") != want) as i64);
-        [lang, uncen, color, -c.pages, -c.size]
+        let repost = (p.first_upload && c.already_uploaded) as i64;
+        [lang, uncen, color, repost, -c.pages, -c.size]
     };
-    let mut ranked: Vec<(&CopyFacts, [i64; 5])> = copies.iter().map(|c| (c, key(c))).collect();
+    let mut ranked: Vec<(&CopyFacts, [i64; 6])> = copies.iter().map(|c| (c, key(c))).collect();
     ranked.sort_by_key(|r| r.1);
     let (best, second) = (ranked.first()?, ranked.get(1)?);
-    let rule = (0..5).find(|&i| best.1[i] != second.1[i])?;
+    let rule = (0..6).find(|&i| best.1[i] != second.1[i])?;
     let why = match rule {
         0 => {
             let mut l = p.language.clone();
@@ -339,10 +357,47 @@ pub fn preferred(copies: &[CopyFacts], p: &Prefer) -> Option<(i64, String)> {
         1 => "uncensored".to_string(),
         2 if p.color == Some(true) => "colorized".to_string(),
         2 => "black and white".to_string(),
-        3 => "most pages".to_string(),
+        3 => "not already uploaded".to_string(),
+        4 => "most pages".to_string(),
         _ => "biggest".to_string(),
     };
     Some((best.0.id, why))
+}
+
+/// Said of a group with a copy the site tagged "already uploaded".
+const REPOST: &str = "tagged already uploaded on the site";
+
+/// Whether E-Hentai's `other:already uploaded` is on this gallery: the site already had the
+/// same gallery when this one was uploaded.
+pub fn already_uploaded(conn: &Connection, gallery_id: i64) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM tags t JOIN gallery_tags gt ON gt.tag_id=t.id
+              WHERE t.namespace='other' AND t.name='already uploaded' AND gt.gallery_id=?1)",
+        )?
+        .query_row([gallery_id], |r| r.get(0))?)
+}
+
+/// Rank higher the groups holding a copy tagged "already uploaded", and say so. Never kept
+/// with the group (tags come and go with lookups): done each time groups are shown. A
+/// translation or another edition, grouped only for the rules on which copy to keep, is not
+/// what the tag is about.
+pub fn rank_reposts(conn: &Connection, groups: &mut [Group]) -> Result<()> {
+    for g in groups.iter_mut() {
+        let has = |r: &str| g.reasons.iter().any(|x| x == r);
+        if has(REPOST) || has("another language") || has("another edition") {
+            continue;
+        }
+        for &id in &g.ids {
+            if already_uploaded(conn, id)? {
+                g.score += 0.2;
+                g.reasons.push(REPOST.to_string());
+                break;
+            }
+        }
+    }
+    groups.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.ids.cmp(&b.ids)));
+    Ok(())
 }
 
 /// Two galleries' languages allow them to be copies of one: the same, or one without words.
@@ -590,6 +645,76 @@ struct PageReader<'a> {
     hashes: HashMap<(i64, usize), Option<u64>>,
 }
 
+/// The setting that keeps what `check_pages` found, so a search reads only pairs it hasn't
+/// compared: a line a pair, its two fingerprints (which change with the files) and 1 when
+/// their pages differ, 0 when alike. Raise the number when the comparing itself changes.
+pub const COMPARED: &str = "dupe_pages_compared_1";
+
+/// Pairs compared before, by their galleries' fingerprints (the lower first): do they differ.
+struct Compared {
+    pairs: HashMap<(String, String), bool>,
+    fingerprints: HashMap<i64, String>,
+    added: bool,
+}
+
+impl Compared {
+    fn load(conn: &Connection) -> Result<Compared> {
+        let text = crate::db::get_setting(conn, COMPARED).unwrap_or_default();
+        let pairs = text
+            .lines()
+            .filter_map(|l| {
+                let mut w = l.split(' ');
+                let pair = (w.next()?.to_string(), w.next()?.to_string());
+                Some((pair, w.next()? == "1"))
+            })
+            .collect();
+        let fingerprints = conn
+            .prepare("SELECT id, fingerprint FROM galleries")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Compared {
+            pairs,
+            fingerprints,
+            added: false,
+        })
+    }
+
+    fn key(&self, a: i64, b: i64) -> Option<(String, String)> {
+        let (a, b) = (self.fingerprints.get(&a)?, self.fingerprints.get(&b)?);
+        Some((a.min(b).clone(), a.max(b).clone()))
+    }
+
+    /// As `PageReader::differ`, read only the first time. What couldn't be read isn't kept.
+    fn differ(&mut self, reader: &mut PageReader, a: i64, b: i64) -> Option<bool> {
+        let key = self.key(a, b);
+        if let Some(known) = key.as_ref().and_then(|k| self.pairs.get(k)) {
+            return Some(*known);
+        }
+        let differ = reader.differ(a, b)?;
+        if let Some(k) = key {
+            self.pairs.insert(k, differ);
+            self.added = true;
+        }
+        Some(differ)
+    }
+
+    /// Kept for the next search, less the pairs whose files have changed or gone.
+    fn save(&self, conn: &Connection) -> Result<()> {
+        if !self.added {
+            return Ok(());
+        }
+        let here: std::collections::HashSet<&String> = self.fingerprints.values().collect();
+        let mut lines: Vec<String> = self
+            .pairs
+            .iter()
+            .filter(|((a, b), _)| here.contains(a) && here.contains(b))
+            .map(|((a, b), differ)| format!("{a} {b} {}", *differ as u8))
+            .collect();
+        lines.sort_unstable();
+        crate::db::set_setting(conn, COMPARED, &lines.join("\n"))
+    }
+}
+
 impl PageReader<'_> {
     fn pages(&mut self, gid: i64) -> Option<&Pages> {
         if !self.galleries.contains_key(&gid) {
@@ -682,8 +807,8 @@ impl PageReader<'_> {
 /// different galleries (a series' chapters often share a cover). For each pair a few
 /// pages inside are compared by picture; copies whose pages are all clearly different
 /// are split apart, and a group left with one goes. Groups of the same files, and pairs
-/// whose pages can't be read, stay as found. `each(done, of)` follows along; false stops
-/// (the rest kept as found).
+/// whose pages can't be read, stay as found. Pairs compared in an earlier search aren't read
+/// again (see `COMPARED`). `each(done, of)` follows along; false stops (the rest kept as found).
 pub fn check_pages(
     conn: &Connection,
     roots: &HashMap<i64, PathBuf>,
@@ -697,6 +822,11 @@ pub fn check_pages(
         galleries: HashMap::new(),
         hashes: HashMap::new(),
     };
+    let mut compared = Compared::load(conn).unwrap_or_else(|_| Compared {
+        pairs: HashMap::new(),
+        fingerprints: HashMap::new(),
+        added: false,
+    });
     let (mut done, mut stopped) = (0, false);
     let mut out = Vec::new();
     for g in groups {
@@ -715,7 +845,7 @@ pub fn check_pages(
         let mut seen_alike = vec![false; n];
         for i in 0..n {
             for j in i + 1..n {
-                match reader.differ(g.ids[i], g.ids[j]) {
+                match compared.differ(&mut reader, g.ids[i], g.ids[j]) {
                     Some(true) => continue,
                     Some(false) => {
                         seen_alike[i] = true;
@@ -746,6 +876,13 @@ pub fn check_pages(
                 reasons,
             });
         }
+    }
+    // Only a shortcut: not kept, the next search reads them again.
+    if let Err(e) = compared.save(conn) {
+        crate::log::warn(
+            "tools",
+            format!("The pages compared could not be kept: {e:#}"),
+        );
     }
     out.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.ids.cmp(&b.ids)));
     out
@@ -945,7 +1082,7 @@ pub fn saved(conn: &Connection) -> Result<Vec<Group>> {
         .map(|g| g.1)
         .filter(|g| g.ids.len() > 1)
         .collect();
-    out.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.ids.cmp(&b.ids)));
+    rank_reposts(conn, &mut out)?;
     Ok(out)
 }
 
@@ -1039,8 +1176,20 @@ mod tests {
             .reasons
             .contains(&"pages inside alike".to_string()));
         assert_eq!(seen, vec![(1, 1)]);
-        // Unreadable pages (the folder gone): left as found.
+        // Searched again with a folder gone: nothing is read, what was found before still holds.
         std::fs::remove_dir_all(dir.path().join("Sample Story Extra")).unwrap();
+        let group = |ids: Vec<i64>| Group {
+            ids,
+            exact: false,
+            score: 1.0,
+            reasons: vec![],
+        };
+        let again = check_pages(&conn, &roots, vec![group(vec![1, 2, 3])], &mut |_, _| true);
+        assert_eq!((again.len(), again[0].ids.clone()), (1, vec![1, 2]));
+        // Its files changed since: read, not remembered.
+        conn.execute("UPDATE galleries SET fingerprint='fp3b' WHERE id=3", [])
+            .unwrap();
+        // Unreadable pages: left as found.
         let again = check_pages(
             &conn,
             &roots,

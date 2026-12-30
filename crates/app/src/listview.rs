@@ -379,7 +379,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     };
     let title_w = (avail_w - left_w - right_w - 34.0).max(120.0);
 
-    // Row positions.
+    // Row positions, and where they were as last drawn.
+    let mut before: Option<Vec<f32>> = None;
     let key = (app.rows_version, app.rows.len(), title_w as u32, style);
     if app.list_layout.key != key || app.list_layout.offsets.len() != app.rows.len() + 1 {
         let mut y = 0.0;
@@ -389,7 +390,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             y += row_height(style, row, title_w);
         }
         offsets.push(y);
-        app.list_layout = Layout { key, offsets };
+        let old = std::mem::replace(&mut app.list_layout, Layout { key, offsets });
+        before = Some(old.offsets);
     }
     let content_h = *app.list_layout.offsets.last().unwrap_or(&0.0);
 
@@ -415,6 +417,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     crate::library::keyboard(app, ui, 1);
     let viewport_h = ui.available_height();
+    let rows_at = std::mem::take(&mut app.list_layout.offsets);
+    let place = |offsets: &[f32], i: usize| Some((*offsets.get(i)?, *offsets.get(i + 1)?));
+    crate::library::keep_in_sight(
+        app,
+        |i| place(before.as_deref().unwrap_or(&rows_at), i),
+        |i| place(&rows_at, i),
+    );
+    app.list_layout.offsets = rows_at;
     let mut area = egui::ScrollArea::vertical()
         .id_salt("list")
         .auto_shrink([false, false]);
@@ -427,6 +437,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let origin = ui.max_rect().min;
         ui.set_height(content_h);
         ui.set_width(avail_w);
+        app.list_seen = (viewport.min.y, viewport.max.y);
         let offsets = std::mem::take(&mut app.list_layout.offsets);
         let n = app.ids.len().min(offsets.len().saturating_sub(1));
         if let Some(sel) = reveal.filter(|s| *s < n) {

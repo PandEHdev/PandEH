@@ -6,6 +6,8 @@
 //! above a confidence), and every accepted one is in Tools → Undo like a decision made by
 //! hand.
 
+use crate::keys::Choice;
+use crate::lookup_ui::Decision;
 use crate::widgets::count;
 use crate::App;
 use eframe::egui::{self, Color32};
@@ -1190,6 +1192,74 @@ fn tuning_settings(app: &mut App, ui: &mut egui::Ui) {
 }
 
 /// The picked suggestion: both covers, both titles, the model's reason, and what to do.
+/// What came of a choice key on a suggestion.
+enum Own {
+    /// It is what the model suggests: accept that.
+    AsSuggested,
+    /// Decided otherwise, and the suggestion dismissed.
+    Decided,
+    Nothing,
+}
+
+/// A choice key on a review suggestion: link that search result, or none of them.
+fn own_result(app: &mut App, ctx: &egui::Context, s: &Suggestion, choice: Choice) -> Own {
+    let review = pandeh_lookup::reviews_all(&app.conn, Some(s.gallery_id))
+        .ok()
+        .and_then(|l| l.into_iter().find(|r| r.site == s.site));
+    let Some(r) = review else {
+        return Own::Nothing;
+    };
+    let theirs = s.choice.as_ref().map(|(url, _)| url);
+    let decision = match choice {
+        Choice::Nth(n) => match r.candidates.get(n - 1) {
+            Some(c) if Some(&c.url) == theirs => return Own::AsSuggested,
+            Some(_) => Decision::Accept(n - 1),
+            None => return Own::Nothing,
+        },
+        Choice::None if theirs.is_none() => return Own::AsSuggested,
+        Choice::None => Decision::Skip,
+    };
+    app.decide(ctx, &r, decision);
+    let _ = llm::set_state(&app.conn, s.gallery_id, TASK_REVIEW, "dismissed");
+    Own::Decided
+}
+
+/// A choice key on a duplicate group's suggestion: keep that copy, or they aren't duplicates.
+fn own_copy(app: &mut App, ctx: &egui::Context, s: &Suggestion, choice: Choice) -> Own {
+    let (ids, keep) = llm::dupes_group(s);
+    let still = app.ai_dupe_groups().is_none_or(|g| g.contains(&ids));
+    if !still {
+        return Own::Nothing;
+    }
+    let pick = match choice {
+        Choice::Nth(n) => match llm::copies(&app.conn, &ids).unwrap_or_default().get(n - 1) {
+            Some(c) => Some(c.gallery_id),
+            None => return Own::Nothing,
+        },
+        Choice::None => None,
+    };
+    if pick == keep {
+        return Own::AsSuggested;
+    }
+    let of_group = |g: &&pandeh_core::dupes::Group| g.ids.iter().all(|id| ids.contains(id));
+    let group = app
+        .tools
+        .dupes
+        .as_ref()
+        .and_then(|l| l.iter().find(of_group));
+    if pick.is_none() && group.is_some_and(|g| g.exact) {
+        app.status = Some(crate::dupes_ui::SAME_FILES.into());
+        return Own::Nothing;
+    }
+    // First, as deciding on the group can take its suggestion with it.
+    let _ = llm::set_state(&app.conn, s.gallery_id, llm::TASK_DUPES, "dismissed");
+    match pick {
+        Some(gid) => app.keep_duplicate(ctx, &ids, gid),
+        None => app.not_duplicates(ctx, vec![ids]),
+    }
+    Own::Decided
+}
+
 fn review_details(
     app: &mut App,
     ui: &mut egui::Ui,
@@ -1293,6 +1363,7 @@ fn review_details(
             .id_salt("ai-cands")
             .default_open(true)
             .show(ui, |ui| {
+                let tip = "On the gallery picked: its number links that result, Q none of them";
                 for (i, c) in r.candidates.iter().enumerate() {
                     let text = if Some(i) == pick {
                         egui::RichText::new(format!("{}. {}", i + 1, c.title)).strong()
@@ -1302,7 +1373,8 @@ fn review_details(
                     ui.add(
                         egui::Hyperlink::from_label_and_url(text.small(), &c.url)
                             .open_in_new_tab(true),
-                    );
+                    )
+                    .on_hover_text(tip);
                 }
             });
     } else {
@@ -2220,7 +2292,7 @@ fn rows_for(app: &mut App, step: Step, list: &[Suggestion], ui: &egui::Ui) -> Ve
                     .map(|g| {
                         app.card(*g)
                             .map(|c| app.shown_title(&c.g))
-                            .unwrap_or_else(|| format!("gallery {g}"))
+                            .unwrap_or_else(|| format!("gallery #{g}"))
                     })
                     .collect();
                 let joined = names.join("  /  ");
@@ -2411,6 +2483,28 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                 act = Some((t, enter));
             }
         }
+        // A number takes that result, or keeps that copy; Q takes none of them. As the model
+        // says, it accepts its suggestion; otherwise it is your own decision instead.
+        if let (Some(choice), [s]) = (ui.input(crate::keys::choice), &targets(app)[..]) {
+            let own = match step {
+                Step::Review => own_result(app, &ctx, s, choice),
+                Step::Dupes => own_copy(app, &ctx, s, choice),
+                Step::NotFound => Own::Nothing,
+            };
+            match own {
+                Own::AsSuggested => act = Some((vec![s.clone()], true)),
+                Own::Nothing => {}
+                Own::Decided => {
+                    let next =
+                        at.and_then(|i| ids.get(i + 1).or(i.checked_sub(1).map(|p| &ids[p])));
+                    app.ai.selected = next.copied();
+                    app.ai.anchor = app.ai.selected;
+                    app.ai.detail = None;
+                    app.ai.copies = None;
+                    app.ai_refresh();
+                }
+            }
+        }
     }
 
     if !app.ai.stats_open {
@@ -2511,7 +2605,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
         });
         if app.ai.stats_open {
             ui.separator();
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| stats_page(app, ui));
+            egui::ScrollArea::vertical().id_salt("ai-stats").auto_shrink([false, false]).show(ui, |ui| stats_page(app, ui));
             return;
         }
         ui.horizontal_wrapped(|ui| {
@@ -2607,7 +2701,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
             return;
         }
         const ROW_H: f32 = 22.0;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW_H, rows.len(), |ui, range| {
+        egui::ScrollArea::vertical().id_salt(("ai-list", step as u8)).auto_shrink([false, false]).show_rows(ui, ROW_H, rows.len(), |ui, range| {
             for i in range {
                 let r = &rows[i];
                 let s = &r.s;

@@ -10,6 +10,8 @@
 //!   characters Windows forbids.)
 //! - The rest of those blocks (「」 、。 half-width katakana …): a Japanese system font. The
 //!   system lookup picks fonts by script, and these are punctuation, so it never finds one.
+//! - Symbols the system lookup has no font for ("★" "☆" …): Segoe UI Symbol, which it never
+//!   offers.
 //! - Every font borrowed from the system is moved onto the baseline of the font in use. egui
 //!   places a fallback font's glyphs by that font's own ascent and line height, so Japanese
 //!   text sat about half a step higher than the Latin text around it.
@@ -39,19 +41,17 @@ fn full_width_of(c: u32) -> Option<u32> {
     }
 }
 
-/// Characters the Japanese system font is loaded for when the system lookup finds nothing:
-/// CJK Symbols and Punctuation, and Halfwidth and Fullwidth Forms.
+/// Characters a Japanese font is best for when the system lookup finds nothing: CJK Symbols
+/// and Punctuation, and Halfwidth and Fullwidth Forms.
 fn japanese(c: u32) -> bool {
     matches!(c, 0x3000..=0x303F | 0xFF00..=0xFFEF)
 }
 
-/// Fonts shipped with Windows 10 and 11 that have those ranges, best first: (file, face).
-const CANDIDATES: &[(&str, u32)] = &[
-    ("YuGothR.ttc", 0),
-    ("YuGothM.ttc", 0),
-    ("meiryo.ttc", 0),
-    ("msgothic.ttc", 0),
-];
+/// Fonts shipped with Windows 10 and 11 that have those ranges, best first (each face 0).
+const JAPANESE: &[&str] = &["YuGothR.ttc", "YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"];
+
+/// And for any other character: symbols.
+const SYMBOLS: &[&str] = &["seguisym.ttf", "YuGothR.ttc", "msgothic.ttc"];
 
 /// The font a family starts with (what a fallback is lined up with): (name, bytes).
 fn base_of(family: &FontFamily) -> (&'static str, &'static [u8]) {
@@ -66,8 +66,8 @@ pub struct Fallback {
     system_fonts: egui_system_font_provider::SystemFontProvider,
     /// Patched copies, by the name of the font they were made from.
     patched: Mutex<HashMap<&'static str, Option<Arc<Vec<u8>>>>>,
-    /// The Japanese font once read (None: not tried yet; Some(None): none found).
-    japanese: Mutex<Option<Option<(String, Arc<Vec<u8>>, u32)>>>,
+    /// Fonts read from the system's own folder, by file (None: not there).
+    installed: Mutex<HashMap<&'static str, Option<Arc<Vec<u8>>>>>,
 }
 
 impl Fallback {
@@ -75,7 +75,7 @@ impl Fallback {
         Self {
             system_fonts: egui_system_font_provider::SystemFontProvider::new(),
             patched: Default::default(),
-            japanese: Default::default(),
+            installed: Default::default(),
         }
     }
 
@@ -86,19 +86,24 @@ impl Fallback {
             .clone()
     }
 
-    fn japanese(&self) -> Option<(String, Arc<Vec<u8>>, u32)> {
-        let mut data = self.japanese.lock().unwrap_or_else(|e| e.into_inner());
-        data.get_or_insert_with(|| {
-            let dir =
-                PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()))
-                    .join("Fonts");
-            CANDIDATES.iter().find_map(|(file, face)| {
-                std::fs::read(dir.join(file))
-                    .ok()
-                    .map(|bytes| (file.to_string(), Arc::new(bytes), *face))
-            })
+    /// The first of the fonts for this character that has it: (file, bytes).
+    fn installed(&self, c: u32) -> Option<(&'static str, Arc<Vec<u8>>)> {
+        let files = if japanese(c) { JAPANESE } else { SYMBOLS };
+        let mut read = self.installed.lock().unwrap_or_else(|e| e.into_inner());
+        files.iter().find_map(|file| {
+            let bytes = read
+                .entry(file)
+                .or_insert_with(|| {
+                    let windows =
+                        std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+                    std::fs::read(PathBuf::from(windows).join("Fonts").join(file))
+                        .ok()
+                        .map(Arc::new)
+                })
+                .clone()?;
+            let has = FontRef::from_index(&bytes, 0).ok()?.charmap().map(c)?;
+            (has != skrifa::GlyphId::NOTDEF).then_some((*file, bytes))
         })
-        .clone()
     }
 }
 
@@ -123,15 +128,14 @@ impl FontProvider for Fallback {
         }
         let mut insert = match self.system_fonts.font_for(request) {
             Some(found) => found,
-            None if japanese(c) => {
-                let (file, bytes, face) = self.japanese()?;
+            None => {
+                let (file, bytes) = self.installed(c)?;
                 FontInsert {
-                    name: format!("fullwidth:{file}"),
-                    data: FontData::from_blob(bytes, face),
+                    name: format!("installed:{file}"),
+                    data: FontData::from_blob(bytes, 0),
                     families: family(),
                 }
             }
-            None => return None,
         };
         insert.data.tweak.y_offset_factor =
             baseline_shift(base, insert.data.bytes(), insert.data.index).unwrap_or(0.0);
@@ -401,6 +405,16 @@ mod tests {
     use super::*;
     use skrifa::instance::{LocationRef, Size};
     use skrifa::raw::TableProvider;
+
+    #[cfg(windows)]
+    #[test]
+    fn stars_in_titles_have_a_font() {
+        let fonts = Fallback::new();
+        for c in "★☆♪♡「」、".chars() {
+            let (file, _) = fonts.installed(c as u32).unwrap();
+            assert_eq!(file == "seguisym.ttf", !japanese(c as u32), "{c}: {file}");
+        }
+    }
 
     #[test]
     fn full_width_forms_are_the_normal_glyphs_with_room_around_them() {

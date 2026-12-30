@@ -621,6 +621,8 @@ impl App {
             Some(i) => i,
             None => {
                 self.ids.push(gid);
+                // Just downloaded, say, and not listed yet: gone to when it is.
+                self.reveal_gid = Some(gid);
                 self.ids.len() - 1
             }
         };
@@ -1234,6 +1236,7 @@ impl App {
                 }
             }
             Action::FullNames => self.toggle_title_parts(ctx),
+            Action::Undo => self.undo_last(ctx),
             // Library-only actions do nothing here.
             Action::OpenSelected
             | Action::FocusSearch
@@ -1477,6 +1480,10 @@ const UV: Rect = Rect {
 };
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    let _on = app
+        .reader
+        .as_ref()
+        .map(|r| pandeh_core::log::on_gallery(r.g.id));
     let ctx = ui.ctx().clone();
     if !app.fullscreen {
         menu_bar(app, ui);
@@ -2217,6 +2224,7 @@ fn status_bar(app: &mut App, ui: &mut egui::Ui) {
     let mut toggle: Option<Action> = None;
     let mut install: Option<Upscaler> = None;
     let status = app.status.clone();
+    let mut clear_status = false;
     egui::Panel::bottom("reader_status").show(ui, |ui| {
         ui.horizontal(|ui| {
             let number = egui::Label::new(egui::RichText::new(format!("{shown} / {total}")).strong()).sense(Sense::click());
@@ -2326,6 +2334,7 @@ fn status_bar(app: &mut App, ui: &mut egui::Ui) {
                 crate::widgets::spinner(ui);
                 ui.label(format!("Installing {}…", u.label()));
             } else if let Some(msg) = &status {
+                clear_status = crate::activity::clear_button(ui);
                 // One line, leaving room for the page's flags after it.
                 let room = (ui.available_width() - 260.0).max(120.0);
                 if crate::activity::one_line(ui, egui::RichText::new(msg).weak(), room) {
@@ -2356,6 +2365,9 @@ fn status_bar(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     if let Some(p) = jump {
         app.go_to_page(p);
+    }
+    if clear_status {
+        app.clear_message();
     }
     if goto {
         if let Some(r) = &mut app.reader {
@@ -2720,7 +2732,7 @@ pub struct Osd {
     pub path: bool,
     pub size: bool,
     /// A rounded box with large text, a line each (as a video player's OSD); or one line
-    /// of plain outlined text, the folder and file joined into one path (as an image viewer's).
+    /// of outlined text on a dark strip, the folder and file joined into one path (as an image viewer's).
     pub boxed: bool,
     /// Shown for a few seconds after a gallery opens or a page turns, then faded out.
     pub brief: bool,
@@ -2730,7 +2742,7 @@ pub struct Osd {
     pub text: f32,
     /// The line's color: 0 white, 1 green, 2 yellow.
     pub color: u8,
-    /// The box's opacity, 0 (none: the text alone) to 1, and its text's (0.2 to 1).
+    /// The opacity of the box, or of the strip behind the line, 0 (none: the text alone) to 1, and its text's (0.2 to 1).
     pub back: f32,
     pub fore: f32,
 }
@@ -3051,7 +3063,8 @@ fn paint_osd(
             y += gh + 2.0;
         }
     } else {
-        // Plain text, outlined in black so it reads on any page.
+        // Plain text on a dark strip: an outline alone is lost in a page of fine detail, small
+        // text above all. It is outlined as well, for a faint strip or none.
         let color = fade(Osd::COLORS[osd.color as usize].1).gamma_multiply(osd.fore);
         let shadow = fade(Color32::BLACK).gamma_multiply(osd.fore);
         let line = lines.remove(0);
@@ -3061,6 +3074,11 @@ fn paint_osd(
         } else {
             view.min + egui::vec2(6.0, 4.0)
         };
+        painter.rect_filled(
+            Rect::from_min_size(at, galley.size()).expand2(egui::vec2(4.0, 2.0)),
+            3.0,
+            fade(Color32::BLACK).gamma_multiply(osd.back),
+        );
         for d in [
             egui::vec2(-1.0, 0.0),
             egui::vec2(1.0, 0.0),

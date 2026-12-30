@@ -23,6 +23,9 @@ use std::time::Duration;
 pub const DEFAULT_PORT: u16 = 47781;
 /// The userscript, served with the port and key filled in.
 const USERSCRIPT: &str = include_str!("../../../companion/pandeh.user.js");
+/// Its icon in the userscript manager's list: in the script itself, so that it shows with PandEH
+/// closed and nothing is fetched for it. 64 x 64, from the program's icon.ico.
+const SCRIPT_ICON: &[u8] = include_bytes!("../../../companion/icon.png");
 /// A gallery seen in the browser waits this long for its download to show up.
 const PENDING_DAYS: i64 = 14;
 /// Title agreement needed to link without asking.
@@ -255,7 +258,7 @@ pub fn link(conn: &Connection, gallery_id: i64, sent: &Sent) -> Result<()> {
     // just queued to have its metadata read (see `apply`): that read still happens.
     conn.execute(
         "UPDATE lookup_queue SET state='done', detail='', updated_at=?2 WHERE gallery_id=?1 AND state IN ('pending', 'identified', 'review', 'none', 'failed')
-           AND NOT (state='identified' AND detail='refresh' AND site<>?3)",
+           AND NOT (state='identified' AND detail IN ('refresh', 'relinked') AND site<>?3)",
         params![gallery_id, pandeh_core::now_ms(), p.site()],
     )?;
     conn.execute("DELETE FROM pending_links WHERE url=?1", [&c.url])?;
@@ -460,12 +463,13 @@ pub fn script_seen() -> Option<String> {
 
 /// The version of the userscript that comes with this PandEH (its @version).
 /// The script's header as the update check reads it: this port in its addresses, and no
-/// line with the key in it (the manager keeps the @downloadURL it was installed with).
+/// line with the key in it (the manager keeps the @downloadURL it was installed with), nor the
+/// icon, which comes with the script.
 pub fn update_header(port: u16) -> String {
     let header = USERSCRIPT.split("// ==/UserScript==").next().unwrap_or("");
     let lines: Vec<String> = header
         .lines()
-        .filter(|l| !l.contains("__PANDEH_KEY__"))
+        .filter(|l| !l.contains("__PANDEH_KEY__") && !l.contains("__PANDEH_ICON__"))
         .map(|l| l.replace("__PANDEH_PORT__", &port.to_string()))
         .collect();
     format!("{}\n// ==/UserScript==\n", lines.join("\n"))
@@ -822,7 +826,11 @@ fn handle(
         }
         let script = USERSCRIPT
             .replace("__PANDEH_PORT__", &port.to_string())
-            .replace("__PANDEH_KEY__", key);
+            .replace("__PANDEH_KEY__", key)
+            .replace(
+                "__PANDEH_ICON__",
+                &format!("data:image/png;base64,{}", crate::llm::base64(SCRIPT_ICON)),
+            );
         return respond(&stream, "200 OK", "text/javascript", &script);
     }
     // The userscript manager checking for a newer version (the script's @updateURL): the
@@ -2708,7 +2716,7 @@ pub fn mark_replaced(
                 id,
                 gallery_id,
                 pandeh_core::trash::reason::NEWER_DOWNLOAD,
-                "Newer version downloaded, yours carried over",
+                pandeh_core::history::CARRIED_BY_DOWNLOAD,
             )?;
             continue;
         }
@@ -2735,7 +2743,7 @@ pub fn mark_replaced(
             gallery_id,
             &done,
             true,
-            &format!("Newer version downloaded, yours carried over: {names}"),
+            &format!("{}: {names}", pandeh_core::history::CARRIED_BY_DOWNLOAD),
         )?;
         L::info(
             "download",

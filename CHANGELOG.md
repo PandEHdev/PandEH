@@ -3,6 +3,78 @@
 Versions are `MAJOR.MINOR.PATCH`: a minor version for new features, a patch version for
 fixes alone.
 
+## 1.3.0 — Undo key, search in Settings and faster decisions
+
+- **Ctrl+Z takes back the last change you made**, in every view and in the reader: a copy kept, Not duplicates,
+  a gallery hidden, a rating, a tag and so on (Tools → Undo has them all). In the Dupe Checker the group comes back
+  and is picked again. It asks first about a change from before PandEH was started, and about one that moves files.
+- **Numbers decide**, in the number row or on the number pad: in Lookup's To review, 1–9 accepts that
+  candidate (they only showed it before; ← → do that now), and in Duplicate galleries each copy has a
+  number that keeps it. **Q** is none of these: skipped, or not duplicates. The same goes for Compare
+  side by side, Newer versions (1 uses the newer one) and AI check.
+- **A search box in Settings and in Tools**: finds a setting, tool or keyboard shortcut in either by its
+  name or by other words for it, and opens its page at the place.
+- **Find duplicates is much faster after the first time**: it remembers which look-alike pairs it has
+  compared, and reads only new or changed ones. The list also updates by itself after a link is changed.
+- **Duplicate galleries say when a copy is tagged "already uploaded" on E-Hentai**, in the list,
+  side by side and in the details panel, and rank the group higher for it. A new rule in **Which copy
+  to keep** (Settings → Dupe Checker, off by default) keeps the copy without the tag. The titles of a
+  group line up now, too.
+- **What PandEH does by itself is one state in the status bar**: **Background** beside the lookup's sites
+  is running, paused, stopped or idle, and says on hover what that is (rescans, covers, newer versions,
+  uploader comments and the like) and how much is left. The message on the left is now only for what
+  you started, how it ended, and faults. It can be cleared with the ✖ before it, or by opening the
+  activity log, where it stays.
+- **Automatic backups can go in a folder you choose** (Settings → Tools, or Tools → Backup & export),
+  on another drive say. While it can't be reached they are saved in the data folder, and the status
+  bar says so; a backup that failed used to go unsaid.
+- **Lookup settings are a sidebar in the Lookup view**, as Download settings are on the Downloads page:
+  a button beside Back to library shows and hides them (or the Sidebar key), and their parts fold
+  away. Hidden to start with. They are still in Settings and in Tools as well.
+- **Reaching the share of the image limit set in PandEH is a pause, not a failure**: the download says
+  **Paused: image limit** and goes on by itself when there is room again, looking once an hour. Those
+  that had failed that way go on when PandEH starts.
+- **What E-Hentai says it doesn't have is looked for on ExHentai too**, with ExHentai's sign-in: newer
+  versions downloaded by themselves, and downloads image by image, no longer give up there.
+- **A finished download no longer has the whole library looked through**: only what was saved is read,
+  and the folder watcher doesn't start a second scan for it. The Rescan button, the start of PandEH,
+  the rescan in the background and changes made outside PandEH look through everything as before.
+- **Problem reports are anonymized instead of blanked out.** A gallery of yours goes by its number in
+  PandEH (`[gallery #1234]`), and anything else by a label that stays the same through the report
+  (`[text 3]`, `[path 4]`), so it shows which lines are about the same thing. At the end is what
+  those names are like: roughly how long, which scripts, and any unusual character. The words of a
+  title are never in it. A crash says which gallery it was working on, by its number, and
+  **`id:1234`** in the search box finds a gallery by it.
+- **On-screen info as a text line has a dark strip behind it**, so it can be read on any page. How
+  solid it is can be set (Settings → Reader); 0% is the outlined text alone, as before.
+- **A link to Violentmonkey** under Install Userscript, in Settings and the setup wizard, for those
+  without a userscript manager yet. Any other with the usual `GM_` functions does as well. The
+  companion has PandEH's icon in the manager's list (script 1.70).
+- With an empty queue, **Start** in the Lookup view goes on with background reading that **Pause** stopped.
+
+Fixed:
+
+- **Downloads image by image stopped too early.** The count of your image limit never went down
+  for pictures downloaded since E-Hentai's My Home was read, which was once a day. My Home is now read
+  when one starts, every half hour and before stopping, so the figure is your account's own.
+- **Galleries waiting on E-Hentai could wait for ever** while ExHentai read uploader comments in the
+  background, or the other way round. That also held up the check for newer versions, which waits
+  for an empty queue.
+- **A wrong link taken off left the wrong gallery's tags behind**. They go with it now (yours stay),
+  and with another link to the same site left, that one's tags are read again in their place.
+- After **Mark for deletion** in Compare side by side, its other buttons and keys could act on the
+  next group or pair instead of the one shown.
+- Closing Compare side by side left the list scrolled as far as the pages had been, not at the group
+  compared. The next comparison also starts at its first page now.
+- With the reader in a window of its own, the open gallery slid out of sight in the library when
+  downloads came in above it.
+- Undoing **Not duplicates** brings the group back at once, not at the next search.
+- Uploader comments weren't found for galleries linked on e-hentai.org that only ExHentai still
+  shows ("HTTP 404" in the log). With ExHentai on they are now read there, and those missed are looked
+  for once more. A gallery that is gone from both is said by name, and no longer as a warning.
+- A gallery whose uploader comment was being read when the connection dropped was passed over for good.
+- ★, ☆ and some other symbols were drawn as an empty box, in the Dupe Checker and in titles.
+
 ## 1.2.0 — Notifications, sidebars and Koakuma
 
 - **Notifications can be chosen** (Settings → General): downloads you added, newer versions downloaded

@@ -3,6 +3,7 @@
 //! Anything that changes library files happens only after an explicit
 //! confirmation that says what will happen.
 
+use crate::find;
 use crate::widgets::galleries;
 use crate::{App, Event};
 use eframe::egui::{self, Color32, Key};
@@ -172,8 +173,23 @@ pub enum Tab {
     Bench,
 }
 
+/// The tools down the left of the Tools window, in the workflow's order first: lookup
+/// settings, the delete queue, undo.
+pub const TABS: [(Tab, &str); 8] = [
+    (Tab::Lookup, "Online lookup"),
+    (Tab::Delete, "Delete queue"),
+    (Tab::Undo, "Undo"),
+    (Tab::Problems, "Problems"),
+    (Tab::Pack, "Pack / unpack"),
+    (Tab::Backup, "Backup & export"),
+    (Tab::Stats, "Statistics"),
+    (Tab::Bench, "Benchmark"),
+];
+
 #[derive(Default)]
 pub struct ToolsUi {
+    /// The search boxes over the pages of Settings and Tools.
+    pub find: crate::find::Find,
     pub open: bool,
     pub tab: Tab,
     pub message: Option<String>,
@@ -222,6 +238,8 @@ pub struct ToolsUi {
     ),
     /// Galleries asked to be deleted now, waiting for the confirmation.
     delete_now: Option<DeleteAsk>,
+    /// A change the Undo key would take back, asked about first.
+    undo_ask: Option<pandeh_core::history::Last>,
     /// A wrongly named file asked to be deleted (Problems), waiting for the confirmation.
     delete_file: Option<problems::Problem>,
     pub share_trash_folder: bool,
@@ -278,6 +296,8 @@ pub struct ToolsUi {
     /// Settings → Library: sizes are not compared with the site (a library of scraped images).
     pub ignore_sizes: bool,
     pub backup_days: i64,
+    /// The folder chosen for automatic backups; empty: in the data folder.
+    pub backup_dir: String,
     pub slideshow_secs: f32,
     /// The Settings window's page shown.
     pub settings_page: SettingsPage,
@@ -369,6 +389,7 @@ impl App {
         self.tools.ignore_sizes = get(pandeh_core::status::IGNORE_SIZES).is_some_and(|s| s == "1");
         pandeh_core::upscale::set_quality(self.tools.upscale_denoise, self.tools.upscale_tta);
         self.tools.backup_days = get("backup_days").and_then(|s| s.parse().ok()).unwrap_or(7);
+        self.tools.backup_dir = get("backup_dir").unwrap_or_default();
         self.tools.slideshow_secs = get("slideshow_secs")
             .and_then(|s| s.parse().ok())
             .unwrap_or(5.0);
@@ -386,16 +407,50 @@ impl App {
             self.tools.cache_gb << 30,
         );
 
-        // Housekeeping off the UI thread: scheduled backup and purging old share trash.
-        let (days, roots) = (self.tools.backup_days, self.root_paths());
-        let dir = pandeh_core::paths::data_dir().join("backups");
-        self.worker.run(move |conn| {
-            if days > 0 {
-                let _ = export::backup_if_due(conn, &dir, days, 10);
+        // Housekeeping off the UI thread: scheduled backup and purging old share trash. The
+        // backup on its own: its folder may be on a slow share.
+        let (days, dir) = (self.tools.backup_days, self.tools.backup_dir.clone());
+        if days > 0 {
+            let started = crate::store::own_thread(&self.db_path, "backup", move |conn| {
+                match back_up(conn, &dir, days) {
+                    (Some(said), true) => pandeh_core::log::warn("app", said),
+                    (Some(said), false) => pandeh_core::log::info("app", said),
+                    (None, _) => {}
+                }
+            });
+            if let Err(e) = started {
+                pandeh_core::log::warn("app", format!("The backup could not be made: {e:#}"));
             }
+        }
+        let roots = self.root_paths();
+        self.worker.run(move |_| {
             for root in roots.values() {
                 trash::purge_trash(root);
             }
+        });
+    }
+
+    /// Keep automatic backups in `dir` from now on (empty: in the data folder), and make one
+    /// there now, so that a folder that can't be written shows at once.
+    fn set_backup_dir(&mut self, ctx: &egui::Context, dir: String) {
+        let before = backup_folder(&self.tools.backup_dir);
+        self.save_setting("backup_dir", dir.clone());
+        self.tools.backup_dir = dir.clone();
+        let days = self.tools.backup_days;
+        if days <= 0 {
+            return;
+        }
+        self.tool_job(ctx, "Backing up the library", move |conn| {
+            let mut said = back_up(conn, &dir, days).0.unwrap_or_else(|| {
+                format!(
+                    "Backups are kept in {} from now on; the latest there is recent.",
+                    backup_folder(&dir).display()
+                )
+            });
+            if std::fs::read_dir(&before).is_ok_and(|mut d| d.next().is_some()) {
+                said += &format!("\nThose made before stay in {}", before.display());
+            }
+            said
         });
     }
 
@@ -882,7 +937,7 @@ impl App {
                 versions.retain(|v| ids.contains(&v.older) || ids.contains(&v.newer));
             }
             // Look-alike covers are only a start: a few pages inside each pair are compared too.
-            let groups = {
+            let mut groups = {
                 let mut each = |n: usize, of: usize| {
                     running.set(format!(
                         "Comparing pages of look-alike galleries: {n} of {of} groups"
@@ -897,6 +952,9 @@ impl App {
                     "tools",
                     format!("The duplicates found could not be kept: {e:#}"),
                 );
+            }
+            if let Err(e) = dupes::rank_reposts(conn, &mut groups) {
+                pandeh_core::log::warn("tools", format!("Reading the duplicates' tags: {e:#}"));
             }
             pandeh_core::log::info(
                 "tools",
@@ -1549,6 +1607,7 @@ fn settings_window(app: &mut App, ctx: &egui::Context) {
                 .exact_size(SIDEBAR_W)
                 .show(ui, |ui| {
                     ui.add_space(4.0);
+                    find::field(app, ui, find::Window::Settings);
                     for (page, label) in SettingsPage::LISTED {
                         let resp = ui.add_sized(
                             [ui.available_width(), 22.0],
@@ -1566,6 +1625,7 @@ fn settings_window(app: &mut App, ctx: &egui::Context) {
                         };
                         if resp.clicked() {
                             app.tools.settings_page = page;
+                            find::page_picked(app, find::Window::Settings);
                         }
                     }
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -1582,6 +1642,7 @@ fn settings_window(app: &mut App, ctx: &egui::Context) {
                             .clicked()
                         {
                             app.tools.settings_page = SettingsPage::Remove;
+                            find::page_picked(app, find::Window::Settings);
                         }
                         ui.separator();
                     });
@@ -1607,7 +1668,12 @@ fn settings_window(app: &mut App, ctx: &egui::Context) {
                             top: 4,
                             bottom: 4,
                         })
-                        .show(ui, |ui| settings_page(app, ui, page));
+                        .show(ui, |ui| {
+                            if !find::results(app, ui, find::Window::Settings) {
+                                let here = find::Place::Settings(page);
+                                find::page(app, ui, here, |app, ui| settings_page(app, ui, page));
+                            }
+                        });
                 });
         });
     if !open {
@@ -1635,20 +1701,12 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         // The tools down the left, as in Settings; the other windows' buttons at the bottom.
         egui::Panel::left("tools-pages").resizable(false).exact_size(SIDEBAR_W).show(ui, |ui| {
             ui.add_space(4.0);
-            for (tab, label) in [
-                // The workflow's order first: lookup settings, the delete queue, undo.
-                (Tab::Lookup, "Online lookup"),
-                (Tab::Delete, "Delete queue"),
-                (Tab::Undo, "Undo"),
-                (Tab::Problems, "Problems"),
-                (Tab::Pack, "Pack / unpack"),
-                (Tab::Backup, "Backup & export"),
-                (Tab::Stats, "Statistics"),
-                (Tab::Bench, "Benchmark"),
-            ] {
+            find::field(app, ui, find::Window::Tools);
+            for (tab, label) in TABS {
                 let label = if tab == Tab::Delete && !app.tools.queued_ids.is_empty() { format!("{label} ({})", app.tools.queued_ids.len()) } else { label.to_string() };
                 if ui.add_sized([ui.available_width(), 22.0], egui::Button::selectable(app.tools.tab == tab, label).wrap_mode(egui::TextWrapMode::Truncate)).clicked() {
                     app.tools.tab = tab;
+                    find::page_picked(app, find::Window::Tools);
                 }
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -1675,7 +1733,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             if app.tools.busy {
                 ui.horizontal(|ui| {
                     crate::widgets::spinner(ui);
-                    ui.label(pandeh_core::log::running().last().map_or("Working…".to_string(), |r| format!("{}…", r.1)));
+                    ui.label(pandeh_core::log::running_apart()[0].last().map_or("Working…".to_string(), |r| format!("{}…", r.1)));
                     if app.tools.can_stop {
                         let stopping = app.tools.cancel.load(Ordering::Relaxed);
                         let text = if stopping { "Stopping…" } else { "Stop" };
@@ -1693,19 +1751,25 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     }
                 });
             }
-            egui::ScrollArea::vertical().id_salt(("tools-page", app.tools.tab as u8)).auto_shrink([false, false]).show(ui, |ui| match app.tools.tab {
-                Tab::Delete => delete_tab(app, ui),
-                Tab::Undo => undo_tab(app, ui),
-                Tab::Problems => problems_tab(app, ui),
-                Tab::Pack => pack_tab(app, ui),
-                Tab::Backup => backup_tab(app, ui),
-                Tab::Stats => crate::stats_ui::stats_tab(app, ui),
-                Tab::Settings => {
-                    let page = app.tools.settings_page;
-                    settings_page(app, ui, page)
+            egui::ScrollArea::vertical().id_salt(("tools-page", app.tools.tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
+                if find::results(app, ui, find::Window::Tools) {
+                    return;
                 }
-                Tab::Lookup => crate::lookup_ui::tab(app, ui),
-                Tab::Bench => bench_tab(app, ui),
+                let tab = app.tools.tab;
+                find::page(app, ui, find::Place::Tool(tab), |app, ui| match tab {
+                    Tab::Delete => delete_tab(app, ui),
+                    Tab::Undo => undo_tab(app, ui),
+                    Tab::Problems => problems_tab(app, ui),
+                    Tab::Pack => pack_tab(app, ui),
+                    Tab::Backup => backup_tab(app, ui),
+                    Tab::Stats => crate::stats_ui::stats_tab(app, ui),
+                    Tab::Settings => {
+                        let page = app.tools.settings_page;
+                        settings_page(app, ui, page)
+                    }
+                    Tab::Lookup => crate::lookup_ui::tab(app, ui),
+                    Tab::Bench => bench_tab(app, ui),
+                });
             });
         });
     });
@@ -1966,50 +2030,7 @@ fn undo_tab(app: &mut App, ui: &mut egui::Ui) {
             }
         });
     if !undo.is_empty() {
-        // Newest first: an older change can't be undone over a later one to the same galleries.
-        undo.sort_unstable_by(|a, b| b.cmp(a));
-        // Never at once: one entry can hold the whole library, and its files.
-        app.job(
-            &ctx,
-            if undo.len() == 1 {
-                "Undoing a change".to_string()
-            } else {
-                format!("Undoing {} changes", undo.len())
-            },
-            crate::jobs::MANY,
-            move |conn| {
-                let (mut done, mut said) = (0, Vec::new());
-                for id in &undo {
-                    match pandeh_core::history::undo(conn, *id) {
-                        Ok(msg) => {
-                            done += 1;
-                            said.push(msg);
-                        }
-                        Err(e) => {
-                            said.push(format!("Could not undo: {e:#}"));
-                            break;
-                        }
-                    }
-                }
-                (done, undo.len(), said)
-            },
-            |app, ctx, (done, of, mut said)| {
-                // Said here, in the Tools window (the status bar is behind it), and in the activity log.
-                for msg in &said {
-                    pandeh_core::log::info("tools", msg.clone());
-                }
-                let last = said.pop().unwrap_or_default();
-                app.tools.message = Some(if of == 1 {
-                    last
-                } else {
-                    format!("Undid {done} of {of} changes. {last}")
-                });
-                app.tools.undo_picked.clear();
-                // Anything may have changed: galleries, collections, the lookup's lists, the queue.
-                app.reload_lookup_shelf();
-                app.data_changed(ctx);
-            },
-        );
+        app.undo_changes(&ctx, undo, crate::jobs::MANY);
     }
     for (a, b) in pair_again {
         let _ = pandeh_core::history::unignore(&app.conn, a, b);
@@ -2068,6 +2089,155 @@ fn share_trash_setting(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+impl App {
+    /// Take changes back, and say how it went. `size`: how many galleries they were made to
+    /// (jobs::MANY when files may have to be moved back).
+    fn undo_changes(&mut self, ctx: &egui::Context, mut undo: Vec<i64>, size: usize) {
+        // Newest first: an older change can't be undone over a later one to the same galleries.
+        undo.sort_unstable_by(|a, b| b.cmp(a));
+        // Said in the Tools window when that is open (the status bar is behind it), and in
+        // the activity log.
+        let in_tools = self.tools.open;
+        self.job(
+            ctx,
+            if undo.len() == 1 {
+                "Undoing a change".to_string()
+            } else {
+                format!("Undoing {} changes", undo.len())
+            },
+            size,
+            move |conn| {
+                let (mut done, mut said) = (0, Vec::new());
+                let mut to = Vec::new();
+                for id in &undo {
+                    match pandeh_core::history::undo(conn, *id) {
+                        Ok(msg) => {
+                            done += 1;
+                            said.push(msg);
+                            to = pandeh_core::history::galleries_of(conn, &[*id])
+                                .unwrap_or_default();
+                        }
+                        Err(e) => {
+                            said.push(format!("Could not undo: {e:#}"));
+                            break;
+                        }
+                    }
+                }
+                (done, undo.len(), said, to)
+            },
+            move |app, ctx, (done, of, mut said, to)| {
+                for msg in &said {
+                    pandeh_core::log::info("tools", msg.clone());
+                }
+                let last = said.pop().unwrap_or_default();
+                app.say(
+                    in_tools,
+                    if of == 1 {
+                        last
+                    } else {
+                        format!("Undid {done} of {of} changes. {last}")
+                    },
+                );
+                app.tools.undo_picked.clear();
+                app.doubles.go_to = (done > 0 && app.doubles.open).then_some(to);
+                // Anything may have changed: galleries, collections, the lookup's lists, the queue.
+                app.reload_lookup_shelf();
+                app.data_changed(ctx);
+            },
+        );
+    }
+
+    /// The Undo key: take back the last change made by hand. One that moves files back, or was
+    /// made before PandEH was started, is asked about first.
+    pub(crate) fn undo_last(&mut self, ctx: &egui::Context) {
+        // Held down: one change for each press.
+        let fresh = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        });
+        if !fresh || self.tools.undo_ask.is_some() {
+            return;
+        }
+        // On the worker: a change made just now may still be waiting there to be written.
+        let (tx, ctx) = (self.events_tx.clone(), ctx.clone());
+        self.worker.run(move |conn| {
+            let last = pandeh_core::history::last_by_hand(conn);
+            let _ = tx.send(Event::JobDone(Box::new(move |app, ctx| {
+                let in_tools = app.tools.open;
+                match last {
+                    Ok(Some(l)) => {
+                        let start =
+                            pandeh_core::now_ms() - app.started.elapsed().as_millis() as i64;
+                        if l.files || l.at < start {
+                            app.tools.undo_ask = Some(l);
+                        } else {
+                            app.undo_changes(ctx, vec![l.id], l.galleries);
+                        }
+                    }
+                    Ok(None) => app.say(in_tools, "Nothing to undo.".into()),
+                    Err(e) => app.say(in_tools, format!("Could not undo: {e:#}")),
+                }
+            })));
+            ctx.request_repaint();
+        });
+    }
+}
+
+/// The question before the Undo key takes back an older change, or one that moves files.
+pub fn undo_window(app: &mut App, ctx: &egui::Context) {
+    let Some(ask) = &app.tools.undo_ask else {
+        return;
+    };
+    let choice = egui::Modal::new(egui::Id::unique("undo-last")).show(ctx, |ui| {
+        ui.set_max_width(480.0);
+        ui.heading("Undo this change?");
+        ui.add_space(4.0);
+        ui.label(&ask.summary);
+        let stamp = pandeh_core::log::stamp(ask.at);
+        ui.weak(format!("Made {}", stamp.get(..16).unwrap_or(&stamp)));
+        if ask.files {
+            ui.label("Its files are moved or renamed back.");
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let mut choice = None;
+            let yes = ui.button("Undo");
+            // Enter answers it, and no key reaches what is behind.
+            if ui.memory(|m| m.focused().is_none()) {
+                yes.request_focus();
+            }
+            if yes.clicked() {
+                choice = Some(true);
+            }
+            if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                choice = Some(false);
+            }
+            choice
+        })
+        .inner
+    });
+    let Some(yes) = choice.inner else {
+        return;
+    };
+    let Some(ask) = app.tools.undo_ask.take().filter(|_| yes) else {
+        return;
+    };
+    let size = if ask.files {
+        crate::jobs::MANY
+    } else {
+        ask.galleries
+    };
+    app.undo_changes(ctx, vec![ask.id], size);
+}
+
 /// How many changes Undo keeps (Tools → Undo and Settings → Tools).
 fn undo_keep_setting(app: &mut App, ui: &mut egui::Ui) {
     let (count, bytes) = pandeh_core::history::size(&app.conn).unwrap_or_default();
@@ -2100,14 +2270,75 @@ fn backup_setting(app: &mut App, ui: &mut egui::Ui) {
         {
             app.save_setting("backup_days", app.tools.backup_days.to_string());
         }
-        ui.label("days (0 = off), kept in");
-        ui.weak(
-            pandeh_core::paths::data_dir()
-                .join("backups")
-                .display()
-                .to_string(),
-        );
+        ui.label("days (0 = off)");
     });
+    use crate::downloads_ui::ALTERNATE;
+    let ctx = ui.ctx().clone();
+    let own = !app.tools.backup_dir.is_empty();
+    let mut pick = false;
+    // Changing it makes a backup there at once, which is a job like any other here.
+    ui.add_enabled_ui(!app.tools.busy, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Save backups to");
+            if ui
+                .radio(!own, "Automatic")
+                .on_hover_text("The backups folder in PandEH's data folder")
+                .clicked()
+                && own
+            {
+                app.set_backup_dir(&ctx, String::new());
+            }
+            pick |= ui
+                .radio(own, ALTERNATE.0)
+                .on_hover_text("A folder you choose yourself, on another drive say, so that the backups outlive this one. While it can't be reached, they are saved in the data folder.")
+                .clicked()
+                && !own;
+        });
+        ui.horizontal(|ui| {
+            pick |= own && ui.small_button("Choose").clicked();
+            let dir = backup_folder(&app.tools.backup_dir);
+            if ui.small_button("Open").clicked() {
+                crate::reader::open_external(&dir);
+            }
+            ui.add(egui::Label::new(egui::RichText::new(dir.display().to_string()).weak()).truncate());
+        });
+    });
+    if pick {
+        if let Some(p) = crate::dialogs::pick_folder() {
+            let dir = if p == standard_backups() {
+                String::new()
+            } else {
+                p.display().to_string()
+            };
+            if dir != app.tools.backup_dir {
+                app.set_backup_dir(&ctx, dir);
+            }
+        }
+    }
+}
+
+/// Where automatic backups go unless another folder is chosen.
+fn standard_backups() -> PathBuf {
+    pandeh_core::paths::data_dir().join("backups")
+}
+
+/// The folder automatic backups go to: `chosen`, or the standard one when that is empty.
+fn backup_folder(chosen: &str) -> PathBuf {
+    if chosen.is_empty() {
+        standard_backups()
+    } else {
+        PathBuf::from(chosen)
+    }
+}
+
+/// `export::back_up` with the folder chosen, the last ten kept.
+fn back_up(
+    conn: &pandeh_core::rusqlite::Connection,
+    chosen: &str,
+    days: i64,
+) -> (Option<String>, bool) {
+    let own = (!chosen.is_empty()).then(|| std::path::Path::new(chosen));
+    export::back_up(conn, own, &standard_backups(), days, 10)
 }
 
 /// Settings → Tools: the settings of the Tools window's tabs.
@@ -2756,7 +2987,7 @@ fn problems_tab(app: &mut App, ui: &mut egui::Ui) {
                     if app.scan.is_some() {
                         app.downloads.rescan = true;
                     } else {
-                        app.start_scan(&ctx, false);
+                        app.scan_by_itself(&ctx);
                     }
                     format!("Deleted {}; {} stays.", p.filename, p.detail)
                 }
@@ -3520,7 +3751,7 @@ fn reader_settings(app: &mut App, ui: &mut egui::Ui) {
         ui.add_enabled_ui(osd.corner.is_some(), |ui| {
             egui::ComboBox::from_id_salt("osd-style").selected_text(if osd.boxed { "Box" } else { "Text line" }).show_ui(ui, |ui| {
                 ui.selectable_value(&mut osd.boxed, true, "Box").on_hover_text("A rounded box with a line each, as a video player shows");
-                ui.selectable_value(&mut osd.boxed, false, "Text line").on_hover_text("One line of outlined text, the folder and file as one path then [page/pages], as an image viewer shows");
+                ui.selectable_value(&mut osd.boxed, false, "Text line").on_hover_text("One line of text on a dark strip, the folder and file as one path then [page/pages], as an image viewer shows");
             });
         });
     });
@@ -3539,11 +3770,9 @@ fn reader_settings(app: &mut App, ui: &mut egui::Ui) {
                 ui.checkbox(&mut osd.windowed, "In a window too").on_hover_text("Not only in fullscreen");
             });
             ui.horizontal(|ui| {
-                if osd.boxed {
-                    ui.label("Box:");
-                    ui.add(egui::Slider::new(&mut osd.back, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)))
-                        .on_hover_text("How solid the box is: 0% leaves the text alone (outlined so it reads on any page), 100% hides the page under it");
-                }
+                ui.label(if osd.boxed { "Box:" } else { "Background:" });
+                ui.add(egui::Slider::new(&mut osd.back, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)))
+                    .on_hover_text("How solid it is: 0% leaves the text alone, outlined, 100% hides the page under it");
                 ui.label("Text:");
                 ui.add(egui::Slider::new(&mut osd.fore, 0.2..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).on_hover_text("How solid the text is");
             });
@@ -4212,7 +4441,11 @@ pub fn data_folder_settings(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let dir = pandeh_core::paths::data_dir();
     let kind = pandeh_core::platform::drive_kind(&dir);
-    ui.label("The database, thumbnails, page cache, logs and backups are kept in:");
+    ui.label(if app.tools.backup_dir.is_empty() {
+        "The database, thumbnails, page cache, logs and backups are kept in:"
+    } else {
+        "The database, thumbnails, page cache and logs are kept in:"
+    });
     ui.horizontal_wrapped(|ui| {
         ui.add(
             egui::Label::new(egui::RichText::new(dir.display().to_string()).monospace())
@@ -4605,6 +4838,9 @@ pub fn remove_data_window(app: &mut App, ctx: &egui::Context) {
         let size = *size.lock().unwrap_or_else(|e| e.into_inner());
         ui.label(format!("The data folder: {}  ({})", dir.display(), size.map_or("measuring…".to_string(), mb)));
         ui.weak("    the database (tags, ratings, reading progress, collections, settings), thumbnails, page cache, logs, backups, upscalers");
+        if !app.tools.backup_dir.is_empty() {
+            ui.label(format!("Backups in the folder you chose stay: {}", app.tools.backup_dir));
+        }
         ui.label("In Windows Credential Manager: the saved sign-ins (E-Hentai, ExHentai, Koakuma, HentaiNexus) and the AI check's API key");
         ui.weak("    every copy of PandEH on this Windows account shares these, portable ones too: the others lose them as well");
         let location = pandeh_core::paths::location_file();
@@ -4737,7 +4973,7 @@ impl App {
                     Ok(()) => ok += 1,
                     Err(e) => {
                         failed += 1;
-                        pandeh_core::log::warn("tools", format!("The delete queue's timer could not delete gallery {gid}: {e:#}"));
+                        pandeh_core::log::warn("tools", format!("The delete queue's timer could not delete gallery #{gid}: {e:#}"));
                     }
                 }
             }

@@ -47,12 +47,57 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 static FILE: Mutex<Option<(PathBuf, std::fs::File)>> = Mutex::new(None);
 
 /// Running operations: (id, source, what it is doing now).
-static RUNNING: Mutex<Vec<(u64, &'static str, String)>> = Mutex::new(Vec::new());
+/// (number, source, text, whether the program does it by itself).
+static RUNNING: Mutex<Vec<(u64, &'static str, String, bool)>> = Mutex::new(Vec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     /// The operation this thread is running, for `progress`.
     static CURRENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// What this thread is at work on, for a crash to name.
+    static AT_WORK_ON: std::cell::RefCell<Work> = const { std::cell::RefCell::new(Work::Nothing) };
+}
+
+enum Work {
+    Nothing,
+    Gallery(i64),
+    File(String),
+}
+
+/// Until dropped, a crash on this thread says what it was working on (see `on_gallery`).
+#[must_use = "it is forgotten once this is dropped"]
+pub struct WorkingOn(Work);
+
+/// This thread now works on a gallery. A crash says where in the code it happened, but not
+/// which title or picture set it off; with this the log names the gallery, by its number.
+pub fn on_gallery(id: i64) -> WorkingOn {
+    work_on(Work::Gallery(id))
+}
+
+/// The same for a file or folder that has no number yet (one being scanned in).
+pub fn on_file(path: &str) -> WorkingOn {
+    work_on(Work::File(path.to_string()))
+}
+
+fn work_on(new: Work) -> WorkingOn {
+    WorkingOn(AT_WORK_ON.with(|w| w.replace(new)))
+}
+
+impl Drop for WorkingOn {
+    fn drop(&mut self) {
+        let before = std::mem::replace(&mut self.0, Work::Nothing);
+        let _ = AT_WORK_ON.try_with(|w| w.replace(before));
+    }
+}
+
+fn working_on() -> Option<String> {
+    AT_WORK_ON
+        .try_with(|w| match &*w.try_borrow().ok()? {
+            Work::Nothing => None,
+            Work::Gallery(id) => Some(format!("It was working on gallery #{id}")),
+            Work::File(path) => Some(format!("It was working on {}", path.replace('\n', " "))),
+        })
+        .ok()?
 }
 
 /// Also write the log to `<dir>/pandeh.log`.
@@ -85,7 +130,8 @@ pub fn init(dir: &Path) {
 
 static PREVIOUS_CRASH: Mutex<Option<String>> = Mutex::new(None);
 
-/// The first crash (panic) the last session logged: "thread 'main' at file:line: message".
+/// The first crash (panic) the last session logged: "thread 'main' at file:line: message",
+/// and on a second line what it was working on, when that is known.
 /// Only crashes: a session killed or ended by Windows shutting down leaves nothing to say.
 pub fn previous_crash() -> Option<String> {
     PREVIOUS_CRASH
@@ -108,9 +154,17 @@ fn crash_in_last_session(log: &str) -> Option<String> {
     let lines: Vec<&str> = log.lines().collect();
     // Without a start line there is no telling which session a crash is from.
     let from = lines.iter().rposition(|l| is_start(l))?;
-    lines[from..].iter().find_map(|l| {
-        l.split_once(" crash    Panic on ")
-            .map(|(_, rest)| rest.to_string())
+    let panic = |l: &str| Some(l.split_once(" crash    Panic on ")?.1.to_string());
+    let (at, crash) = (from..lines.len()).find_map(|i| Some((i, panic(lines[i])?)))?;
+    // Written right after it (a message of several lines comes between).
+    let on = lines[at + 1..]
+        .iter()
+        .take(40)
+        .take_while(|l| panic(l).is_none())
+        .find_map(|l| l.split_once(" crash    It was working on "));
+    Some(match on {
+        Some((_, what)) => format!("{crash}\nIt was working on {what}"),
+        None => crash,
     })
 }
 
@@ -151,6 +205,9 @@ pub fn install_panic_hook() {
                 "{} error crash    Panic on thread '{name}' at {at}: {msg}",
                 stamp(crate::now_ms())
             );
+            if let Some(on) = working_on() {
+                let _ = writeln!(f, "{} error crash    {on}", stamp(crate::now_ms()));
+            }
             let _ = writeln!(f, "{bt}");
             let _ = f.flush();
         }
@@ -264,12 +321,21 @@ pub fn begin(source: &'static str, text: impl Into<String>) -> Activity {
     RUNNING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((id, source, text));
+        .push((id, source, text, false));
     let previous = CURRENT.with(|c| c.replace(id));
     Activity { id, previous }
 }
 
 impl Activity {
+    /// Whether it is one the program does by itself (see `in_background`).
+    pub fn is_background(&self) -> bool {
+        RUNNING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|r| r.0 == self.id && r.3)
+    }
+
     pub fn set(&self, text: impl Into<String>) {
         set_running(self.id, text.into());
     }
@@ -302,6 +368,28 @@ pub fn progress(text: impl Into<String>) {
     if id != 0 {
         set_running(id, text.into());
     }
+}
+
+/// Whether this thread's current operation is one the program does by itself, which nobody
+/// waits for: the status bar then only says that something goes on in the background.
+pub fn in_background(on: bool) {
+    let id = CURRENT.with(|c| c.get());
+    let mut list = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = list.iter_mut().find(|r| r.0 == id) {
+        r.3 = on;
+    }
+}
+
+/// What is running now, as (source, text): what was asked for, and what the program does by
+/// itself (see `in_background`).
+pub fn running_apart() -> [Vec<(&'static str, String)>; 2] {
+    let list = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    [false, true].map(|own| {
+        list.iter()
+            .filter(|r| r.3 == own)
+            .map(|r| (r.1, r.2.clone()))
+            .collect()
+    })
 }
 
 /// What is running now: (source, text), oldest first.
@@ -376,11 +464,41 @@ mod tests {
             crash_in_last_session(&format!("{older}{clean}{crashed}")).as_deref(),
             Some("thread 'lookup' at lib.rs:1:1: boom")
         );
+        // What it was working on comes with it, but not a later crash's.
+        let on = "2026-11-19 09:30:00 error crash    It was working on gallery #12\n";
+        assert_eq!(
+            crash_in_last_session(&format!("{crashed}{on}")).as_deref(),
+            Some("thread 'lookup' at lib.rs:1:1: boom\nIt was working on gallery #12")
+        );
+        let second = "2026-11-19 09:31:00 error crash    Panic on thread 'x' at lib.rs:2:2: b\n";
+        assert_eq!(
+            crash_in_last_session(&format!("{crashed}{second}{on}")).as_deref(),
+            Some("thread 'lookup' at lib.rs:1:1: boom")
+        );
         // A log that names no start (another program's, say): an old crash is not news.
         assert_eq!(
             crash_in_last_session(&older.replace("PandEH", "Other")),
             None
         );
+    }
+
+    #[test]
+    fn a_thread_knows_what_it_works_on() {
+        assert_eq!(working_on(), None);
+        let outer = on_file("Akane/Paper Lanterns.zip");
+        {
+            let _inner = on_gallery(12);
+            assert_eq!(
+                working_on().as_deref(),
+                Some("It was working on gallery #12")
+            );
+        }
+        assert_eq!(
+            working_on().as_deref(),
+            Some("It was working on Akane/Paper Lanterns.zip")
+        );
+        drop(outer);
+        assert_eq!(working_on(), None);
     }
 
     #[test]
@@ -405,6 +523,13 @@ mod tests {
             assert!(running().iter().any(|r| r.1 == "Doing a thing: 2 of 5"));
             act.set("Almost");
             assert!(running().iter().any(|r| r.1 == "Almost"));
+            // By itself, it is told apart; and back.
+            let at = |i: usize| running_apart()[i].iter().any(|r| r.1 == "Almost");
+            assert!(at(0) && !at(1));
+            in_background(true);
+            assert!(!at(0) && at(1));
+            in_background(false);
+            assert!(at(0) && !at(1));
         }
         assert!(!running().iter().any(|r| r.1 == "Almost"));
         assert_eq!(civil(0), (1970, 1, 1));

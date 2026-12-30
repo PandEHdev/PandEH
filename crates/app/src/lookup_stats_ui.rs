@@ -254,7 +254,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
     if s.searched == 0 && s.reviewed == 0 && s.undone == 0 {
         ui.weak("Nothing counted yet. Every lookup run from now on is counted, and so is what you decide in review.");
     } else {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("lookup-stats").auto_shrink([false, false]).show(ui, |ui| {
             ui.columns(3, |cols| {
                 cols[0].heading("What the lookup decided");
                 egui::Grid::new("stats-outcomes").num_columns(2).spacing([16.0, 4.0]).show(&mut cols[0], |ui| {

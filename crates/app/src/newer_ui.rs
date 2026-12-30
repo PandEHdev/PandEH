@@ -137,6 +137,12 @@ impl App {
         });
     }
 
+    /// Why it stopped, if something needs looking at.
+    pub fn newer_fault(&self) -> Option<&str> {
+        let last = self.newer.last.as_ref().filter(|_| self.newer.on)?;
+        last.1.then_some(last.0.as_str())
+    }
+
     fn newer_done(&mut self, done: anyhow::Result<Step>) {
         let n = &mut self.newer;
         n.busy = false;
@@ -147,7 +153,7 @@ impl App {
         };
         let (text, warn, wait) = match done {
             Ok(Step::Queued(what)) => {
-                self.status = Some(what.clone());
+                pandeh_core::log::info("download", what.clone());
                 self.downloads_added();
                 (what, false, REST)
             }

@@ -1,6 +1,7 @@
 //! The Dupe Checker view: Duplicate galleries (galleries kept twice, compared side by
 //! side page by page) and Doubled pages (pages in one gallery twice, see doubles_ui).
 
+use crate::keys::Choice;
 use crate::App;
 use eframe::egui::{self, Color32};
 use pandeh_core::query::PageRow;
@@ -251,22 +252,22 @@ fn version_buttons(
     };
     let mut act = None;
     if v.contained {
-        if button("Mark as chapter", "Tags the smaller one internal:in a compilation and takes the pair off the list; nothing is moved or deleted (Tools → Undo takes it back)") {
+        if button("Mark as chapter", "1. Tags the smaller one internal:in a compilation and takes the pair off the list; nothing is moved or deleted (Tools → Undo takes it back)") {
             act = Some(VersionAct::Chapter);
         }
         if button(
             "Not related",
-            "Never pair these two again (Tools → Undo takes it back)",
+            "Q. Never pair these two again (Tools → Undo takes it back)",
         ) {
             act = Some(VersionAct::Unrelated);
         }
     } else {
-        if button("Use the newer one", "Moves what is yours to the newer copy; the older goes to the delete queue (Tools → Undo takes it back)") {
+        if button("Use the newer one", "1. Moves what is yours to the newer copy; the older goes to the delete queue (Tools → Undo takes it back)") {
             act = Some(VersionAct::Carry);
         }
         if button(
             "Not versions",
-            "Never pair these two again (Tools → Undo takes it back)",
+            "Q. Never pair these two again (Tools → Undo takes it back)",
         ) {
             act = Some(VersionAct::Unrelated);
         }
@@ -688,6 +689,72 @@ impl App {
         self.open_dupe_checker(DupeTab::Galleries);
     }
 
+    /// Back to the list, at the group or pair that was compared.
+    pub(crate) fn close_compare(&mut self) {
+        self.doubles.compare = None;
+        self.doubles.scroll_to = true;
+    }
+
+    /// Where the galleries being compared are in their list now: it may have changed since
+    /// (one marked for deletion, a search done, a change undone). None once they left it.
+    fn compared_at(&self) -> Option<usize> {
+        let c = self.doubles.compare.as_ref()?;
+        let ids: Vec<i64> = c.sides.iter().map(|s| s.0).collect();
+        match c.kind {
+            Kind::Dupes => {
+                let groups = self.tools.dupes.as_ref()?;
+                // Some of its copies may have left the group.
+                let part = |g: &pandeh_core::dupes::Group| g.ids.iter().all(|id| ids.contains(id));
+                groups
+                    .iter()
+                    .position(|g| g.ids == ids)
+                    .or_else(|| groups.iter().position(part))
+            }
+            Kind::Versions => self
+                .tools
+                .versions
+                .iter()
+                .position(|v| ids == [v.older, v.newer]),
+        }
+    }
+
+    /// The group or pair a change just undone put back in the Dupe Checker: chosen in its
+    /// list, or compared again when the change was made there.
+    pub(crate) fn go_to_undone(&mut self, ctx: &egui::Context, ids: &[i64]) {
+        if ids.is_empty() || !self.doubles.open {
+            return;
+        }
+        self.drop_queued_from_dupes();
+        let comparing = self.doubles.compare.as_ref().map(|c| c.kind);
+        match self.doubles.tab {
+            DupeTab::Galleries => {
+                let has = |g: &pandeh_core::dupes::Group| ids.iter().all(|id| g.ids.contains(id));
+                let at = (self.tools.dupes.as_ref()).and_then(|d| d.iter().position(has));
+                if let Some(i) = at {
+                    self.doubles.dupes_at = i;
+                    self.doubles.scroll_to = true;
+                    if comparing == Some(Kind::Dupes) {
+                        self.open_compare(ctx, i);
+                    }
+                }
+            }
+            DupeTab::Versions => {
+                let has = |v: &pandeh_core::versions::Version| {
+                    ids.iter().all(|id| [v.older, v.newer].contains(id))
+                };
+                if let Some(i) = self.tools.versions.iter().position(has) {
+                    self.doubles.versions_at = i;
+                    self.doubles.versions_shown = Default::default();
+                    self.doubles.scroll_to = true;
+                    if comparing == Some(Kind::Versions) {
+                        self.open_version(ctx, i);
+                    }
+                }
+            }
+            DupeTab::Pages => {}
+        }
+    }
+
     /// Compare a group of duplicate galleries side by side.
     pub fn open_compare(&mut self, ctx: &egui::Context, group: usize) {
         self.doubles.dupes_at = group;
@@ -699,7 +766,7 @@ impl App {
             .map(|g| g.ids.clone())
         {
             Some(ids) => self.open_sides(ctx, Kind::Dupes, group, ids, None),
-            None => self.doubles.compare = None,
+            None => self.close_compare(),
         }
     }
 
@@ -722,7 +789,7 @@ impl App {
                     keys.map(|mut k| [k.next().unwrap_or_default(), k.next().unwrap_or_default()]);
                 self.open_sides(ctx, Kind::Versions, index, ids, keys)
             }
-            None => self.doubles.compare = None,
+            None => self.close_compare(),
         }
     }
 
@@ -863,7 +930,7 @@ impl App {
             .map(|&g| {
                 self.card(g)
                     .map(|c| c.g.folder_name.clone())
-                    .unwrap_or_else(|| format!("gallery {g} (no longer in the library)"))
+                    .unwrap_or_else(|| format!("gallery #{g} (no longer in the library)"))
             })
             .collect();
         names.join(" / ")
@@ -1008,13 +1075,20 @@ impl App {
                             pandeh_core::history::mark_chapter(c, v.older, v.newer, &last)?;
                         }
                         VersionAct::Carry => {
-                            used = pandeh_core::versions::use_instead(
-                                c,
-                                v.older,
-                                v.newer,
-                                pandeh_core::trash::reason::NEWER_VERSION,
-                                "Used the newer one",
-                            )?;
+                            let one = |c: &pandeh_core::rusqlite::Connection| {
+                                pandeh_core::versions::use_instead(
+                                    c,
+                                    v.older,
+                                    v.newer,
+                                    pandeh_core::trash::reason::NEWER_VERSION,
+                                    "Used the newer one",
+                                )
+                            };
+                            used = if by_itself {
+                                pandeh_core::history::by_itself(c, one)?
+                            } else {
+                                one(c)?
+                            };
                         }
                     }
                     gone.insert((v.older, v.newer));
@@ -1138,17 +1212,34 @@ fn trouble(steps: anyhow::Result<pandeh_core::db::Steps>) -> Option<String> {
     }
 }
 
-/// The ★ on the copy the preference rules choose, saying which rule did; room kept on the others.
+/// "already uploaded" on a copy E-Hentai has tagged so.
+fn repost_note(app: &App, ui: &mut egui::Ui, gid: i64) {
+    if pandeh_core::dupes::already_uploaded(&app.conn, gid).unwrap_or(false) {
+        ui.colored_label(
+            Color32::from_rgb(235, 175, 60),
+            egui::RichText::new("already uploaded").small(),
+        )
+        .on_hover_text("This copy has E-Hentai's tag other:already uploaded: the site already had this gallery when it was uploaded, so it is almost certainly a duplicate");
+    }
+}
+
+/// The ★ on the copy the preference rules choose, saying which rule did; the same room is
+/// kept on the others, so what follows lines up.
 fn star(ui: &mut egui::Ui, best: &Option<(i64, String)>, gid: i64) {
+    const W: f32 = 14.0;
     match best {
         Some((id, why)) if *id == gid => {
-            ui.colored_label(Color32::from_rgb(235, 190, 70), "★")
-                .on_hover_text(format!(
-                    "The copy to keep: {why} (Settings → Dupe Checker → Which copy to keep)"
-                ));
+            fixed(
+                ui,
+                W,
+                egui::RichText::new("★").color(Color32::from_rgb(235, 190, 70)),
+            )
+            .on_hover_text(format!(
+                "The copy to keep: {why} (Settings → Dupe Checker → Which copy to keep)"
+            ));
         }
         _ => {
-            ui.add_space(12.0);
+            fixed(ui, W, egui::RichText::new(""));
         }
     }
 }
@@ -1189,7 +1280,8 @@ fn put_back_groups(
 
 const HIDE_TIP: &str = "Leaves it out of the library and the Dupe Checker without moving or deleting anything (Tools → Undo, or Show hidden, takes it back)";
 
-/// Hide or Unhide for one copy: (the gallery, whether to hide it) when clicked.
+/// Hide or Unhide for one copy: (the gallery, whether to hide it) when clicked. As wide as
+/// Unhide either way, so what follows lines up row after row.
 fn hide_button(app: &App, ui: &mut egui::Ui, gid: i64) -> Option<(i64, bool)> {
     let hidden = app.tools.hidden_ids.contains(&gid);
     let (label, tip) = if hidden {
@@ -1197,10 +1289,19 @@ fn hide_button(app: &App, ui: &mut egui::Ui, gid: i64) -> Option<(i64, bool)> {
     } else {
         ("Hide", HIDE_TIP)
     };
-    ui.small_button(label)
-        .on_hover_text(tip)
-        .clicked()
-        .then_some((gid, !hidden))
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text = ui
+        .painter()
+        .layout_no_wrap("Unhide".into(), font, Color32::WHITE);
+    let w = text.size().x + 2.0 * ui.spacing().button_padding.x;
+    ui.add(
+        egui::Button::new(label)
+            .small()
+            .min_size(egui::vec2(w.ceil(), 0.0)),
+    )
+    .on_hover_text(tip)
+    .clicked()
+    .then_some((gid, !hidden))
 }
 
 /// The button that hides the older copy of a version pair (or the chapter).
@@ -1323,6 +1424,7 @@ pub(crate) fn details_notes(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Contex
             if id != gid {
                 ui.weak(&facts);
             }
+            repost_note(app, ui, id);
         }
         ui.horizontal_wrapped(|ui| {
             if ui.small_button("Compare side by side").clicked() {
@@ -1632,14 +1734,22 @@ pub(crate) fn prefer_settings(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
     });
+    ui.checkbox(&mut p.first_upload, "Keep copies not tagged already uploaded")
+        .on_hover_text("Of copies otherwise alike by the rules above, one whose gallery has E-Hentai's tag other:already uploaded is not the one kept, even with more pages. It changes only which copy is chosen, not which are grouped");
     ui.weak("Then the copy with the most pages, then the biggest.");
     if &p != app.prefer() {
+        // Which copies are grouped changes with every rule but this one: search again.
+        let regroup = pandeh_core::dupes::Prefer {
+            first_upload: p.first_upload,
+            ..app.prefer().clone()
+        } != p;
         app.save_setting(pandeh_core::dupes::Prefer::SETTING, p.to_setting());
         app.doubles.prefer = Some(p);
         app.doubles.preferred.clear();
-        // Which copies are grouped changes with the rules: search again.
-        let ctx = ui.ctx().clone();
-        app.find_dupes(&ctx, None);
+        if regroup {
+            let ctx = ui.ctx().clone();
+            app.find_dupes(&ctx, None);
+        }
     }
 }
 
@@ -1847,7 +1957,7 @@ fn galleries(app: &mut App, ui: &mut egui::Ui) {
             }
             if app.tools.busy {
                 crate::widgets::spinner(ui);
-                ui.label(pandeh_core::log::running().last().map_or("Looking…".to_string(), |r| format!("{}…", r.1)));
+                ui.label(pandeh_core::log::running_apart()[0].last().map_or("Looking…".to_string(), |r| format!("{}…", r.1)));
             }
         });
         let Some(groups) = app.tools.dupes.clone() else {
@@ -1889,8 +1999,19 @@ fn galleries(app: &mut App, ui: &mut egui::Ui) {
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             app.doubles.dupes_picked.clear();
         }
+        // A number keeps that copy of the group picked, Q says they aren't duplicates.
+        match choice_key(app, ui, app.doubles.dupes_picked.len()) {
+            Some(Choice::Nth(n)) => {
+                let ids = &groups[at].ids;
+                let copy = ids.iter().take(COPIES_LISTED).nth(n - 1);
+                keep = copy.map(|gid| (ids.clone(), *gid));
+            }
+            Some(Choice::None) if groups[at].exact => app.status = Some(SAME_FILES.into()),
+            Some(Choice::None) => ignore = Some(groups[at].ids.clone()),
+            None => {}
+        }
         let mut menu: Option<(MenuAct, Vec<Vec<i64>>)> = None;
-        let area = scroll_to_row(app, ui, egui::ScrollArea::vertical().auto_shrink([false, false]), ROW_H, at);
+        let area = scroll_to_row(app, ui, egui::ScrollArea::vertical().id_salt("dupes-list").auto_shrink([false, false]), ROW_H, at);
         area.show_rows(ui, ROW_H, groups.len(), |ui, range| {
             for i in range {
                 let g = &groups[i];
@@ -1980,10 +2101,12 @@ fn galleries(app: &mut App, ui: &mut egui::Ui) {
                     });
                     // Each copy, as Newer versions lists its two: Keep, its title (to the library), what of yours is on it.
                     let best = app.preferred_copy(&g.ids);
-                    for &gid in g.ids.iter().take(3) {
+                    for (n, &gid) in g.ids.iter().take(COPIES_LISTED).enumerate() {
                         let Some(card) = app.card(gid) else { continue };
                         let mine = app.user_data_text(gid);
+                        let n = n + 1;
                         ui.horizontal(|ui| {
+                            ui.strong(format!("{n}.")).on_hover_text(format!("{n} keeps this copy, on the row picked (↑ ↓)"));
                             if ui.small_button("Keep this one").on_hover_text("Moves what is yours on the other copies to this one; they go to the delete queue (Tools → Undo takes it back)").clicked() {
                                 keep = Some((g.ids.clone(), gid));
                             }
@@ -2000,7 +2123,10 @@ fn galleries(app: &mut App, ui: &mut egui::Ui) {
                             }
                             // Room left for the site link after the title, when it has one.
                             let has_links = !pandeh_core::db::sources(&app.conn, gid).unwrap_or_default().is_empty();
-                            let title_w = if has_links { (ui.available_width() - 420.0).max(200.0) } else { ui.available_width() };
+                            // And for the site's "already uploaded".
+                            let reposted = pandeh_core::dupes::already_uploaded(&app.conn, gid).unwrap_or(false);
+                            let room = if has_links { 420.0 } else { 0.0 } + if reposted { 110.0 } else { 0.0 };
+                            let title_w = if room > 0.0 { (ui.available_width() - room).max(200.0) } else { ui.available_width() };
                             let clicked = ui.scope(|ui| {
                                 ui.set_max_width(title_w);
                                 title_link(app, ui, gid, egui::RichText::new(text).small(), false)
@@ -2008,6 +2134,7 @@ fn galleries(app: &mut App, ui: &mut egui::Ui) {
                             if clicked {
                                 show = Some(gid);
                             }
+                            repost_note(app, ui, gid);
                             links_note(app, ui, gid, &g.ids);
                         });
                     }
@@ -2015,11 +2142,11 @@ fn galleries(app: &mut App, ui: &mut egui::Ui) {
                         if ui.small_button("Compare side by side").clicked() {
                             open = Some(i);
                         }
-                        if !g.exact && ui.small_button("Not duplicates").on_hover_text("Never group these again (Tools → Undo takes it back)").clicked() {
+                        if !g.exact && ui.small_button("Not duplicates").on_hover_text("Q, on the row picked. Never group these again (Tools → Undo takes it back)").clicked() {
                             ignore = Some(g.ids.clone());
                         }
-                        if g.ids.len() > 3 {
-                            ui.weak(format!("{} more: Compare side by side shows them all", g.ids.len() - 3));
+                        if g.ids.len() > COPIES_LISTED {
+                            ui.weak(format!("{} more: Compare side by side shows them all", g.ids.len() - COPIES_LISTED));
                         }
                     });
                 });
@@ -2144,7 +2271,7 @@ fn versions(app: &mut App, ui: &mut egui::Ui) {
             auto_versions_toggle(app, ui);
             if app.tools.busy {
                 crate::widgets::spinner(ui);
-                ui.label(pandeh_core::log::running().last().map_or("Looking…".to_string(), |r| format!("{}…", r.1)));
+                ui.label(pandeh_core::log::running_apart()[0].last().map_or("Looking…".to_string(), |r| format!("{}…", r.1)));
             }
         });
         if app.tools.dupes.is_none() {
@@ -2242,8 +2369,18 @@ fn versions(app: &mut App, ui: &mut egui::Ui) {
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             app.doubles.versions_picked.clear();
         }
+        // 1 does what the row's first button does, Q says they aren't versions of one gallery.
+        match choice_key(app, ui, app.doubles.versions_picked.len()) {
+            Some(Choice::Nth(1)) => {
+                let these = pairs_of(app, &rows[at]);
+                let what = if these[0].contained { VersionAct::Chapter } else { VersionAct::Carry };
+                act = Some((these, what));
+            }
+            Some(Choice::None) => act = Some((pairs_of(app, &rows[at]), VersionAct::Unrelated)),
+            _ => {}
+        }
         let mut menu: Option<(MenuAct, Vec<pandeh_core::versions::Version>)> = None;
-        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        let mut area = egui::ScrollArea::vertical().id_salt("versions-list").auto_shrink([false, false]);
         if std::mem::take(&mut app.doubles.scroll_to) {
             let middle = (ui.available_height() - height(&rows[at])) / 2.0;
             area = area.vertical_scroll_offset((tops[at] - middle.max(0.0)).max(0.0));
@@ -2434,10 +2571,10 @@ fn versions(app: &mut App, ui: &mut egui::Ui) {
                         if many {
                             let k = these.len();
                             if first.contained {
-                                if ui.small_button(format!("Mark as chapter ({k})")).on_hover_text("Tags the smaller ones internal:in a compilation and takes them off the list; nothing is moved or deleted (Tools → Undo takes each back)").clicked() {
+                                if ui.small_button(format!("Mark as chapter ({k})")).on_hover_text("1. Tags the smaller ones internal:in a compilation and takes them off the list; nothing is moved or deleted (Tools → Undo takes each back)").clicked() {
                                     act = Some((these.clone(), VersionAct::Chapter));
                                 }
-                            } else if ui.small_button(format!("Use the newer one ({k})")).on_hover_text("Moves what is yours on the older copies above to the newest one; they go to the delete queue (Tools → Undo takes each back)").clicked() {
+                            } else if ui.small_button(format!("Use the newer one ({k})")).on_hover_text("1. Moves what is yours on the older copies above to the newest one; they go to the delete queue (Tools → Undo takes each back)").clicked() {
                                 act = Some((these.clone(), VersionAct::Carry));
                             }
                             return;
@@ -2528,6 +2665,14 @@ fn compare(app: &mut App, ui: &mut egui::Ui) {
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(2));
     }
+    let listed = app.compared_at();
+    if let (Some(at), Some(c)) = (listed, app.doubles.compare.as_mut()) {
+        c.group = at;
+        match c.kind {
+            Kind::Dupes => app.doubles.dupes_at = at,
+            Kind::Versions => app.doubles.versions_at = at,
+        }
+    }
     let Some(c) = app.doubles.compare.as_ref() else {
         return;
     };
@@ -2545,12 +2690,14 @@ fn compare(app: &mut App, ui: &mut egui::Ui) {
         Kind::Versions => app.tools.versions.len(),
     };
     if index >= count {
-        app.doubles.compare = None;
+        app.close_compare();
         return;
     }
+    // No longer in the list: the one after it stands in its place.
+    let next = index + listed.is_some() as usize;
     // A chapter held by a bigger gallery rather than a newer version: worded so.
     let contained =
-        kind == Kind::Versions && app.tools.versions.get(index).is_some_and(|v| v.contained);
+        kind == Kind::Versions && listed.is_some_and(|i| app.tools.versions[i].contained);
     let mut go: Option<Option<usize>> = None;
     let mut mark: Option<i64> = None;
     let mut show: Option<i64> = None;
@@ -2558,6 +2705,8 @@ fn compare(app: &mut App, ui: &mut egui::Ui) {
     // A copy of a duplicate group to keep (the others' data moves to it, they are queued).
     let mut keep: Option<i64> = None;
     let mut hide: Option<(i64, bool)> = None;
+    // They aren't duplicates of each other.
+    let mut none = false;
     // ← → the previous and next in the list, Esc back to it (when nothing is being typed).
     if !app.org.typing && !app.tools.open && !app.tools.settings_open {
         let (left, right, esc) = ui.input(|i| {
@@ -2569,10 +2718,28 @@ fn compare(app: &mut App, ui: &mut egui::Ui) {
         });
         if left && index > 0 {
             go = Some(Some(index - 1));
-        } else if right && index + 1 < count {
-            go = Some(Some(index + 1));
+        } else if right && next < count {
+            go = Some(Some(next));
         } else if esc {
             go = Some(None);
+        }
+        // As in the lists: a number keeps that copy (or 1 uses the newer one), Q for neither.
+        let choice = ui.input(crate::keys::choice);
+        match (kind, choice) {
+            (Kind::Dupes, Some(Choice::Nth(n))) => {
+                keep = sides.iter().take(4).nth(n - 1).map(|s| s.0);
+            }
+            (Kind::Dupes, Some(Choice::None)) => none = true,
+            (Kind::Versions, Some(c)) => {
+                let what = match c {
+                    Choice::Nth(1) if contained => Some(VersionAct::Chapter),
+                    Choice::Nth(1) => Some(VersionAct::Carry),
+                    Choice::Nth(_) => None,
+                    Choice::None => Some(VersionAct::Unrelated),
+                };
+                act = listed.map(|i| app.tools.versions[i].clone()).zip(what);
+            }
+            _ => {}
         }
     }
     egui::CentralPanel::default().show(ui, |ui| {
@@ -2584,23 +2751,26 @@ fn compare(app: &mut App, ui: &mut egui::Ui) {
                 go = Some(Some(index - 1));
             }
             ui.label(format!("{} of {count}", index + 1));
-            if ui.add_enabled(index + 1 < count, egui::Button::new("Next ▶")).clicked() {
-                go = Some(Some(index + 1));
+            if ui.add_enabled(next < count, egui::Button::new("Next ▶")).clicked() {
+                go = Some(Some(next));
             }
             ui.separator();
             match kind {
                 Kind::Dupes => {
-                    let Some(group) = app.tools.dupes.as_ref().and_then(|d| d.get(index)).cloned() else { return };
+                    let Some(group) = app.tools.dupes.as_ref().and_then(|d| d.get(listed?)).cloned() else { return };
                     ui.strong(if group.exact { "Same names and sizes" } else { "Look-alike" });
                     ui.weak(reasons_text(&group));
-                    if !group.exact && ui.button("Not duplicates").on_hover_text("Never group these again (Tools → Undo takes it back)").clicked() {
+                    if none && group.exact {
+                        app.status = Some(SAME_FILES.into());
+                    }
+                    if !group.exact && (ui.button("Not duplicates").on_hover_text("Q. Never group these again (Tools → Undo takes it back)").clicked() || none) {
                         app.not_duplicates(&ctx, vec![group.ids.clone()]);
                         let left = app.tools.dupes.as_ref().map_or(0, |d| d.len());
                         go = Some((left > 0).then(|| index.min(left - 1)));
                     }
                 }
                 Kind::Versions => {
-                    let Some(v) = app.tools.versions.get(index).cloned() else { return };
+                    let Some(v) = listed.and_then(|i| app.tools.versions.get(i)).cloned() else { return };
                     ui.strong(version_heading(&v));
                     ui.weak(version_text(&v));
                     if !v.contained
@@ -2675,6 +2845,10 @@ fn compare(app: &mut App, ui: &mut egui::Ui) {
                             _ => "Newer copy",
                         });
                     }
+                    if kind == Kind::Dupes {
+                        let n = side + 1;
+                        ui.weak(format!("Copy {n}")).on_hover_text(format!("{n} keeps this copy"));
+                    }
                     if title_link(app, ui, *gid, egui::RichText::new(app.shown_title(&card.g)).strong(), true) {
                         show = Some(*gid);
                     }
@@ -2696,7 +2870,12 @@ fn compare(app: &mut App, ui: &mut egui::Ui) {
                     }
                     .on_hover_text("Rating, favorite, tags you added, collections, site links, reading place and an edited title: what Use the newer one moves");
                     let all: Vec<i64> = shown.iter().map(|s| s.0).collect();
-                    ui.horizontal_wrapped(|ui| links_note(app, ui, *gid, &all));
+                    ui.horizontal_wrapped(|ui| {
+                        if kind == Kind::Dupes {
+                            repost_note(app, ui, *gid);
+                        }
+                        links_note(app, ui, *gid, &all);
+                    });
                     if let Some(path) = app.gallery_path(*gid) {
                         ui.add(egui::Label::new(egui::RichText::new(path.display().to_string()).weak().small()).wrap());
                     }
@@ -2729,7 +2908,10 @@ fn compare(app: &mut App, ui: &mut egui::Ui) {
         let row_h = thumb_h + 32.0;
         let full_res = app.doubles.full_res == Some(true);
         let mut on_screen: Vec<(i64, i64)> = Vec::new();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, range| {
+        // A place of its own for each comparison: the lists don't move with it, and the next
+        // one starts at its top.
+        let place = ("compare", sides.iter().map(|s| s.0).collect::<Vec<_>>());
+        egui::ScrollArea::vertical().id_salt(place).auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, range| {
             for row in range {
                 ui.horizontal_top(|ui| {
                     for (side, (gid, pages)) in shown.iter().enumerate() {
@@ -2834,7 +3016,7 @@ fn compare(app: &mut App, ui: &mut egui::Ui) {
             Kind::Dupes => app.open_compare(&ctx, i),
             Kind::Versions => app.open_version(&ctx, i),
         },
-        Some(None) => app.doubles.compare = None,
+        Some(None) => app.close_compare(),
         None => {}
     }
 }
@@ -3113,6 +3295,21 @@ fn list_keys(app: &App, ui: &egui::Ui) -> (bool, bool, bool) {
         )
     })
 }
+
+/// A choice made by its key (keys::choice) for the row or group in question, when nothing
+/// is being typed and no more than one row is picked: with several it isn't plain which is meant.
+fn choice_key(app: &App, ui: &egui::Ui, picked: usize) -> Option<crate::keys::Choice> {
+    if app.org.typing || app.tools.open || app.tools.settings_open || picked > 1 {
+        return None;
+    }
+    ui.input(crate::keys::choice)
+}
+
+/// Said when Q is pressed on a group that can't be told apart.
+pub(crate) const SAME_FILES: &str = "These have the same files, so they are duplicates: a number keeps that copy, and Hide leaves one out of the library.";
+
+/// How many copies of a group its row in the list shows.
+const COPIES_LISTED: usize = 3;
 
 /// `at` moved by the keys within `len` rows: (new place, whether it moved).
 fn step(at: usize, len: usize, up: bool, down: bool) -> (usize, bool) {

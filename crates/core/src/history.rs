@@ -366,7 +366,7 @@ pub fn names(conn: &Connection, ids: &[i64]) -> String {
     let name = |g: &i64| -> String {
         conn.prepare_cached("SELECT folder_name FROM galleries WHERE id=?1")
             .and_then(|mut st| st.query_row([g], |r| r.get(0)))
-            .unwrap_or_else(|_| format!("gallery {g} (no longer in the library)"))
+            .unwrap_or_else(|_| format!("gallery #{g} (no longer in the library)"))
     };
     ids.iter().map(name).collect::<Vec<_>>().join(" / ")
 }
@@ -380,7 +380,7 @@ pub fn what(conn: &Connection, ids: &[i64]) -> String {
                 [one],
                 |r| r.get(0),
             )
-            .unwrap_or_else(|_| format!("gallery {one}")),
+            .unwrap_or_else(|_| format!("gallery #{one}")),
         many => format!("{} galleries", many.len()),
     }
 }
@@ -518,6 +518,74 @@ fn ignored(conn: &Connection, pair: (i64, i64)) -> Result<bool> {
         .exists(params![pair.0, pair.1])?)
 }
 
+/// The kept duplicate groups any of these galleries is in, whole: `dupes::ignore` drops them,
+/// and undoing that puts them back in the list without another search.
+fn dupe_groups_of(conn: &Connection, ids: &[i64]) -> Result<Vec<Value>> {
+    let mut nos = std::collections::BTreeSet::new();
+    let mut st = conn.prepare_cached("SELECT group_no FROM dupe_groups WHERE gallery_id=?1")?;
+    for id in ids {
+        for no in st.query_map([id], |r| r.get::<_, i64>(0))? {
+            nos.insert(no?);
+        }
+    }
+    let mut st = conn.prepare_cached(
+        "SELECT gallery_id, fingerprint, exact, score, reasons, found_at FROM dupe_groups WHERE group_no=?1",
+    )?;
+    let mut out = Vec::new();
+    for no in nos {
+        let rows = st.query_map([no], |r| {
+            Ok(json!([
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?
+            ]))
+        })?;
+        out.push(Value::Array(rows.collect::<rusqlite::Result<_>>()?));
+    }
+    Ok(out)
+}
+
+/// Put such a group back, unless a search since has found those galleries together again.
+fn put_back_group(conn: &Connection, group: &Value) -> Result<()> {
+    let members = group.as_array().map_or(&[][..], |a| a);
+    let mut together: std::collections::HashMap<i64, usize> = Default::default();
+    let mut st = conn.prepare_cached("SELECT group_no FROM dupe_groups WHERE gallery_id=?1")?;
+    for m in members {
+        for no in st.query_map([m[0].as_i64()], |r| r.get::<_, i64>(0))? {
+            let n = together.entry(no?).or_default();
+            *n += 1;
+            if *n > 1 {
+                return Ok(());
+            }
+        }
+    }
+    let no: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(group_no), 0) + 1 FROM dupe_groups",
+        [],
+        |r| r.get(0),
+    )?;
+    for m in members {
+        // One gone from the library since stays out of it.
+        conn.execute(
+            "INSERT OR IGNORE INTO dupe_groups(group_no, gallery_id, fingerprint, exact, score, reasons, found_at)
+             SELECT ?1, id, ?3, ?4, ?5, ?6, ?7 FROM galleries WHERE id=?2",
+            params![
+                no,
+                m[0].as_i64(),
+                m[1].as_str().unwrap_or(""),
+                m[2].as_bool().unwrap_or(false),
+                m[3].as_f64().unwrap_or(0.0),
+                m[4].as_str().unwrap_or(""),
+                m[5].as_i64().unwrap_or(0)
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 /// "Not duplicates" (`kind` "not duplicates") or "Not versions" ("not versions"): these
 /// galleries are never paired again. Recorded with the pairs that were new.
 pub fn not_related(conn: &Connection, kind: &str, ids: &[i64], summary: &str) -> Result<i64> {
@@ -527,8 +595,15 @@ pub fn not_related(conn: &Connection, kind: &str, ids: &[i64], summary: &str) ->
             new.push(json!([pair.0, pair.1]));
         }
     }
+    let groups = dupe_groups_of(conn, ids)?;
     dupes::ignore(conn, ids)?;
-    record(conn, kind, summary, ids, json!({ "unignore": new }))
+    record(
+        conn,
+        kind,
+        summary,
+        ids,
+        json!({ "unignore": new, "groups": groups }),
+    )
 }
 
 /// "Mark as chapter": `chapter` is marked internal:in a compilation and no longer paired with
@@ -550,6 +625,7 @@ pub fn mark_chapter(
     } else {
         vec![json!([chapter, internal::IN_COMPILATION])]
     };
+    let groups = dupe_groups_of(conn, &[chapter, compilation])?;
     dupes::ignore(conn, &[chapter, compilation])?;
     internal::set(conn, chapter, internal::IN_COMPILATION, true)?;
     record(
@@ -557,7 +633,7 @@ pub fn mark_chapter(
         "chapter",
         summary,
         &[chapter, compilation],
-        json!({ "unignore": unignore, "untag": untag }),
+        json!({ "unignore": unignore, "untag": untag, "groups": groups }),
     )
 }
 
@@ -671,6 +747,54 @@ fn later_change(conn: &Connection, id: i64, ids: &str) -> Result<Option<String>>
     Ok(None)
 }
 
+/// Changes PandEH makes by itself while a download comes in start with this.
+pub const CARRIED_BY_DOWNLOAD: &str = "Newer version downloaded, yours carried over";
+
+/// Make changes PandEH wasn't asked for: what `f` keeps for undo is marked so, and
+/// `last_by_hand` passes over it.
+pub fn by_itself<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let before: i64 =
+        conn.query_row("SELECT COALESCE(MAX(id), 0) FROM history", [], |r| r.get(0))?;
+    let out = f(conn)?;
+    conn.execute(
+        "UPDATE history SET undo=json_set(undo, '$.by_itself', json('true')) WHERE id>?1",
+        [before],
+    )?;
+    Ok(out)
+}
+
+/// The newest change made by hand that still stands: what the Undo key takes back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Last {
+    pub id: i64,
+    pub at: i64,
+    pub summary: String,
+    /// How many galleries it was made to.
+    pub galleries: usize,
+    /// Undoing it moves or renames files.
+    pub files: bool,
+}
+
+pub fn last_by_hand(conn: &Connection) -> Result<Option<Last>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, at, summary, ids, COALESCE(json_type(undo, '$.files'), 'null')<>'null' FROM history
+              WHERE undone_at IS NULL AND substr(summary, 1, length(?1))<>?1 AND json_extract(undo, '$.by_itself') IS NULL
+              ORDER BY id DESC LIMIT 1",
+            [CARRIED_BY_DOWNLOAD],
+            |r| {
+                Ok(Last {
+                    id: r.get(0)?,
+                    at: r.get(1)?,
+                    summary: r.get(2)?,
+                    galleries: r.get::<_, String>(3)?.split(',').filter(|s| !s.is_empty()).count(),
+                    files: r.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
 /// Take a change back (after the app reversed its `files_of`, if any). Returns what was
 /// done, for the status bar.
 pub fn undo(conn: &mut Connection, id: i64) -> Result<String> {
@@ -745,6 +869,9 @@ pub fn undo(conn: &mut Connection, id: i64) -> Result<String> {
             "DELETE FROM dupe_ignored WHERE a=?1 AND b=?2",
             params![p[0].as_i64(), p[1].as_i64()],
         )?;
+    }
+    for g in v["groups"].as_array().into_iter().flatten() {
+        put_back_group(&tx, g)?;
     }
     for t in v["untag"].as_array().into_iter().flatten() {
         if let (Some(gid), Some(name)) = (t[0].as_i64(), t[1].as_str()) {

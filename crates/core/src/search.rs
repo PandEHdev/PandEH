@@ -3,7 +3,7 @@
 //! `artist:name`, `-excluded`, `language:english`, `pages:>50`, `rating:>=4`,
 //! `fav:yes`, `status:unread`, `tag:name` (any namespace), `has:link`, `comment:text`, `has:comment`,
 //! `lookup:waiting|review|nomatch|failed|matched`, `source:exhentai` (where its
-//! links point), `internal:skipped` (the program's
+//! links point), `id:1234` (PandEH's own number for a gallery), `internal:skipped` (the program's
 //! own tags, `peh:` for short), quoted values
 //! (`artist:"two words"`), a trailing `*` for prefix matches, and free text
 //! matched against titles.
@@ -63,6 +63,8 @@ pub enum Term {
     },
     Text(String),
     Pages(Cmp, i64),
+    /// `id:1234`: the gallery with this number, which problem reports name it by.
+    Number(i64),
     /// `size:` (yours) or `ssize:` (the site's, when known): bytes, typed in MB.
     Size {
         site: bool,
@@ -336,6 +338,7 @@ pub fn parse(q: &str) -> Terms {
                 let yes = !matches!(value.to_ascii_lowercase().as_str(), "no" | "false" | "0");
                 match key.as_str() {
                     "pages" => parse_cmp(value).map(|(c, n)| Term::Pages(c, n)),
+                    "id" => value.trim_start_matches('#').parse().ok().map(Term::Number),
                     "size" | "ssize" | "sitesize" => {
                         parse_size(value).map(|(cmp, bytes)| Term::Size {
                             site: key != "size",
@@ -488,6 +491,10 @@ pub fn conditions(terms: &Terms) -> (Vec<String>, Vec<Value>) {
                 sql.push(format!("{not}(g.page_count {} ?)", cmp.sql()));
                 params.push(Value::Integer(*n));
             }
+            Term::Number(n) => {
+                sql.push(format!("{not}(g.id = ?)"));
+                params.push(Value::Integer(*n));
+            }
             Term::Size { site, cmp, bytes } => {
                 // The site's only where it is known.
                 let col = if *site { "g.site_size > 0 AND g.site_size" } else { "g.size_bytes" };
@@ -606,6 +613,13 @@ mod tests {
                 (false, Term::Text("-".into()))
             ]
         );
+    }
+
+    #[test]
+    fn a_gallery_by_its_number() {
+        assert_eq!(parse("id:1234"), vec![(false, Term::Number(1234))]);
+        assert_eq!(parse("-id:#7"), vec![(true, Term::Number(7))]);
+        assert_eq!(parse("id:abc"), vec![(false, Term::Text("id:abc".into()))]);
     }
 
     #[test]

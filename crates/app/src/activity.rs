@@ -17,6 +17,8 @@ type SiteState = (String, String, Color32);
 #[derive(Default)]
 pub struct ActivityUi {
     pub open: bool,
+    /// It was open when last drawn.
+    was_open: bool,
     /// Copied from the log as it grows.
     entries: Vec<Entry>,
     seen: u64,
@@ -27,16 +29,43 @@ pub struct ActivityUi {
     sites: Option<(Instant, Vec<SiteState>)>,
     /// The app's last status message and when it appeared: logged once, shown a while.
     last_status: Option<(String, Instant)>,
+    /// The last fault or answer to something asked for: what the bar says when nothing goes on.
+    said: Option<(String, Option<Color32>, Instant)>,
+    /// A lookup that was asked for was running when last looked.
+    lookup_asked: bool,
 }
 
 /// Entries kept in the window (the log keeps its own, larger, file).
 const SHOWN: usize = 2000;
 
+/// How long the bar keeps the last thing said, with nothing newer to say.
+const SAID_FOR: Duration = Duration::from_secs(600);
+
 impl ActivityUi {
+    /// How something the user started ended, for the status bar.
+    pub fn say(&mut self, text: String) {
+        self.said = Some((text, None, Instant::now()));
+    }
+
     fn pull(&mut self) {
         let last = log::last_seq();
         if last != self.seen {
-            self.entries.extend(log::since(self.seen));
+            let new = log::since(self.seen);
+            // Faults, and the jobs of Tools and AI check, which somebody started. What PandEH
+            // does by itself is in the log, not in the bar.
+            for e in &new {
+                let color = match e.level {
+                    Level::Info => None,
+                    Level::Warn => Some(WARN),
+                    Level::Error => Some(BAD),
+                };
+                let status =
+                    e.source == "app" && self.last_status.as_ref().is_some_and(|s| s.0 == e.text);
+                if color.is_some() || status || matches!(e.source, "tools" | "ai") {
+                    self.said = Some((e.text.clone(), color, Instant::now()));
+                }
+            }
+            self.entries.extend(new);
             self.seen = last;
             if self.entries.len() > SHOWN {
                 let cut = self.entries.len() - SHOWN;
@@ -119,21 +148,63 @@ fn site_states(app: &mut App) -> Vec<SiteState> {
     out
 }
 
-/// The bar along the bottom of the library: what is happening now (or the last
-/// thing that did), online lookup state, and library totals. A click opens the
-/// activity log.
-pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
-    if let Some(msg) = &app.status {
-        if app
-            .activity
-            .last_status
-            .as_ref()
-            .is_none_or(|s| &s.0 != msg)
-        {
-            log::info("app", msg.clone());
-            app.activity.last_status = Some((msg.clone(), Instant::now()));
-        }
+/// What PandEH does by itself, as one state beside the sites': its word, its colour, and what
+/// it consists of (for the hover). `running`: the operations going on.
+fn background_state(
+    app: &mut App,
+    running: &[(&'static str, String)],
+) -> (&'static str, Color32, String) {
+    let covers = app.thumbs.background_len();
+    let mut lines: Vec<String> = running.iter().map(|r| r.1.clone()).collect();
+    if covers > 0 {
+        lines.push(format!("Generating covers: {covers} left"));
     }
+    let mut state = if lines.is_empty() {
+        ("idle", Color32::GRAY)
+    } else {
+        ("running", GOOD)
+    };
+    let mut held = |stopped: bool, line: String| {
+        if state.0 != "running" && state.0 != "stopped" {
+            state = if stopped {
+                ("stopped", BAD)
+            } else {
+                ("paused", WARN)
+            };
+        }
+        lines.push(line);
+    };
+    if let Some((what, why)) = app.background_held() {
+        use crate::lookup_ui::Held;
+        let why = match why {
+            Held::ByHand => {
+                "paused with the online lookup, until you press Start in the Lookup view"
+            }
+            Held::Stopped => "stopped with the online lookup (see the Lookup view)",
+            Held::Limit => "paused until tomorrow: they take at most half of a day's requests",
+            Held::Downloads => "paused while downloads run",
+            Held::Turn => "paused; they go on by themselves in a few minutes",
+        };
+        held(why.starts_with("stopped"), format!("Reading {what}: {why}"));
+    }
+    if let Some(why) = app.newer_fault() {
+        held(true, format!("Newer versions: {why}"));
+    }
+    if lines.is_empty() {
+        lines.push("Nothing to do right now".into());
+    }
+    let hover = format!(
+        "What PandEH does by itself: scans, covers, newer versions, and what the lookup reads when its queue is empty\n\n{}\n\nClick for the activity log",
+        lines.join("\n")
+    );
+    (state.0, state.1, hover)
+}
+
+/// The bar along the bottom of the library: what was asked for and is going on (or how it
+/// ended) and faults, then the state of the sites and of what PandEH does by itself, and
+/// library totals. A click opens the activity log.
+pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
+    app.log_status();
     let fresh_status: Option<String> = app.status.clone().filter(|_| {
         app.activity
             .last_status
@@ -141,7 +212,24 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
             .is_some_and(|s| s.1.elapsed() < Duration::from_secs(15))
     });
     app.activity.pull();
-    let running = log::running();
+    let [mut running, mut by_itself] = log::running_apart();
+    let (scan_own, lookup_own) = (app.scan_by_itself, app.lookup.by_itself());
+    running.retain(|r| {
+        let own = (r.0 == "scan" && scan_own) || (r.0 == "lookup" && lookup_own);
+        if own {
+            by_itself.push(r.clone());
+        }
+        !own
+    });
+    // The queue worked through, with something left to read in the background: said now, as
+    // the lookup itself goes on.
+    let lookup_asked = running.iter().any(|r| r.0 == "lookup");
+    if app.activity.lookup_asked && !lookup_asked && by_itself.iter().any(|r| r.0 == "lookup") {
+        app.activity
+            .say("Online lookup: the queue is finished.".into());
+    }
+    app.activity.lookup_asked = lookup_asked;
+    let background = background_state(app, &by_itself);
     if app.totals_stale() {
         let (n, bytes): (i64, i64) = app
             .conn
@@ -173,15 +261,25 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
     if notice.is_some() {
         ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
-    let scan = app.scan.as_ref().map(|p| {
+    let scan = app.scan.as_ref().filter(|_| !scan_own).map(|p| {
         format!(
             "Scanning… {} folders, {} new",
             p.dirs_listed.load(Ordering::Relaxed),
             p.added.load(Ordering::Relaxed)
         )
     });
-    let covers = app.thumbs.background_len();
+    if app
+        .activity
+        .said
+        .as_ref()
+        .is_some_and(|s| s.2.elapsed() > SAID_FOR)
+    {
+        app.activity.said = None;
+    }
+    // What was said can be cleared; work going on, and being offline, are how things are.
+    let mut said = false;
     let (line, color, busy): (String, Option<Color32>, bool) = if let Some((text, color)) = notice {
+        said = true;
         (text, Some(color), false)
     } else if let Some(s) = scan {
         (s, None, true)
@@ -193,22 +291,17 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
         };
         (format!("{text}…{more}"), None, true)
     } else if let Some(msg) = fresh_status {
+        said = true;
         (msg, Some(WARN), false)
-    } else if covers > 0 {
-        (format!("Generating covers… {covers} left"), None, true)
     } else if !app.offline.is_empty() {
         (
             "Library offline: browsing from the local index".to_string(),
             Some(WARN),
             false,
         )
-    } else if let Some(e) = app.activity.entries.last() {
-        let color = match e.level {
-            Level::Info => None,
-            Level::Warn => Some(WARN),
-            Level::Error => Some(BAD),
-        };
-        (e.text.clone(), color, false)
+    } else if let Some((text, color, _)) = &app.activity.said {
+        said = true;
+        (text.clone(), *color, false)
     } else {
         ("Ready".to_string(), None, false)
     };
@@ -237,6 +330,20 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
                 };
                 ui.colored_label(script_color, format!("Script: {}", script.text))
                     .on_hover_text(script.hover);
+                ui.separator();
+                let (state, state_color, hover) = &background;
+                if ui
+                    .add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("Background: {state}")).color(*state_color),
+                        )
+                        .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text(hover)
+                    .clicked()
+                {
+                    app.activity.open = !app.activity.open;
+                }
                 if let Some((_, states)) = &app.activity.sites {
                     for (name, state, color) in states.iter().rev() {
                         ui.separator();
@@ -248,6 +355,9 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
                     if busy {
                         crate::widgets::spinner(ui);
                     }
+                    if said && clear_button(ui) {
+                        app.clear_message();
+                    }
                     let text = egui::RichText::new(line);
                     let text = match color {
                         Some(c) => text.color(c),
@@ -256,7 +366,7 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
                     if one_line(ui, text, ui.available_width()) {
                         app.activity.open = !app.activity.open;
                     }
-                    if !running.is_empty() || app.scan.is_some() {
+                    if !running.is_empty() || !by_itself.is_empty() || app.scan.is_some() {
                         ui.ctx().request_repaint_after(Duration::from_millis(300));
                     }
                 });
@@ -265,6 +375,13 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
     });
     // Keep the lookup state fresh while something may change it.
     ui.ctx().request_repaint_after(Duration::from_secs(3));
+}
+
+/// The ✖ before a message in a status bar. Returns the click.
+pub fn clear_button(ui: &mut egui::Ui) -> bool {
+    ui.small_button("✖")
+        .on_hover_text("Clear this message (it stays in the activity log)")
+        .clicked()
 }
 
 /// A message on one line of a status bar, in at most `room` points: one too long is cut
@@ -305,6 +422,28 @@ pub fn one_line(ui: &mut egui::Ui, text: egui::RichText, room: f32) -> bool {
 }
 
 impl App {
+    /// Puts the app's message in the activity log, once.
+    fn log_status(&mut self) {
+        let Some(msg) = &self.status else { return };
+        let last = &mut self.activity.last_status;
+        if last.as_ref().is_none_or(|s| &s.0 != msg) {
+            log::info("app", msg.clone());
+            *last = Some((msg.clone(), Instant::now()));
+        }
+    }
+
+    /// Takes what was said off the status bars, whichever of the ways it was said. What comes
+    /// next is shown again, the same message too.
+    pub fn clear_message(&mut self) {
+        self.log_status();
+        // So that it isn't taken for something newly said.
+        self.activity.pull();
+        self.status = None;
+        self.notify.notice = None;
+        self.activity.said = None;
+        self.activity.last_status = None;
+    }
+
     fn totals_stale(&self) -> bool {
         self.activity
             .totals
@@ -314,6 +453,11 @@ impl App {
 
 /// Everything the program logged this session, newest at the bottom.
 pub fn window(app: &mut App, ctx: &egui::Context) {
+    // Opened or closed: what was said has been read here, so the status bar needn't keep it.
+    if app.activity.open != app.activity.was_open {
+        app.activity.was_open = app.activity.open;
+        app.clear_message();
+    }
     if !app.activity.open {
         return;
     }
@@ -349,12 +493,10 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     .on_hover_text("Every line below, as text")
                     .clicked()
                 {
-                    let words = |t: &str| {
-                        if app.scrub_reports {
-                            crate::scrub::text(t)
-                        } else {
-                            t.to_string()
-                        }
+                    let anon = app.anonymizer();
+                    let words = |t: &str| match &anon {
+                        Some(a) => a.text(t),
+                        None => t.to_string(),
                     };
                     let text: Vec<String> = app
                         .activity

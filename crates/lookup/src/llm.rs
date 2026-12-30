@@ -1541,6 +1541,8 @@ pub struct Copy {
     pub older_version: bool,
     /// Its language by its tags (None: not stated, or without words).
     pub languages: Option<Vec<String>>,
+    /// The site tagged it "already uploaded".
+    pub already_uploaded: bool,
 }
 
 pub fn copies(conn: &Connection, ids: &[i64]) -> Result<Vec<Copy>> {
@@ -1565,12 +1567,14 @@ pub fn copies(conn: &Connection, ids: &[i64]) -> Result<Vec<Copy>> {
                     linked: r.get(8)?,
                     older_version: r.get(9)?,
                     languages: None,
+                    already_uploaded: false,
                 })
             },
         );
         match c {
             Ok(mut c) => {
                 c.languages = pandeh_core::dupes::language_of(conn, id)?;
+                c.already_uploaded = pandeh_core::dupes::already_uploaded(conn, id)?;
                 out.push(c);
             }
             Err(pandeh_core::rusqlite::Error::QueryReturnedNoRows) => {}
@@ -1645,6 +1649,9 @@ pub fn dupes_question(
             if c.older_version {
                 q += " | the site has a newer version of it";
             }
+            if c.already_uploaded {
+                q += " | the site tagged it already uploaded (it had this gallery before)";
+            }
         } else {
             q += " | not linked to a site";
         }
@@ -1698,6 +1705,7 @@ fn preferred_copy(copies: &[Copy], prefer: &pandeh_core::dupes::Prefer) -> Optio
             id: c.gallery_id,
             languages: c.languages.clone(),
             editions: copy_editions(c),
+            already_uploaded: c.already_uploaded,
             pages: c.pages,
             size: c.size,
         })

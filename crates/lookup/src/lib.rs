@@ -375,6 +375,19 @@ pub fn chapters_left(conn: &Connection, provider: &dyn Provider, now_ms: i64) ->
     Ok(n)
 }
 
+/// galleries.comment_read_at of one that E-Hentai says it doesn't have: ExHentai may, so its
+/// uploader comment is still looked for there, when ExHentai is on.
+const NOT_ON_EHENTAI: i64 = 1;
+
+/// The highest galleries.comment_read_at that still leaves the comment to be read by this site.
+fn comment_unread(provider: &dyn Provider) -> i64 {
+    if provider.site() == ehentai::EX_SITE {
+        NOT_ON_EHENTAI
+    } else {
+        0
+    }
+}
+
 /// The setting for the background comment pass: off unless chosen.
 pub const COMMENTS_SETTING: &str = "lookup_comments";
 
@@ -401,9 +414,10 @@ fn next_comment(
         .collect();
     let sql = format!(
         "SELECT g.id, s.url FROM galleries g JOIN gallery_sources s ON s.gallery_id=g.id
-          WHERE g.missing=0 AND g.description='' AND g.comment_read_at=0 AND s.site IN ({})
+          WHERE g.missing=0 AND g.description='' AND g.comment_read_at<={} AND s.site IN ({})
             AND g.id NOT IN (SELECT gallery_id FROM delete_queue)
           ORDER BY g.id DESC LIMIT 1",
+        comment_unread(provider),
         sisters.join(",")
     );
     Ok(conn
@@ -610,8 +624,9 @@ pub fn comments_left(conn: &Connection, provider: &dyn Provider) -> Result<i64> 
     Ok(conn.query_row(
         &format!(
             "SELECT COUNT(DISTINCT g.id) FROM galleries g JOIN gallery_sources s ON s.gallery_id=g.id
-              WHERE g.missing=0 AND g.description='' AND g.comment_read_at=0 AND s.site IN ({})
+              WHERE g.missing=0 AND g.description='' AND g.comment_read_at<={} AND s.site IN ({})
                 AND g.id NOT IN (SELECT gallery_id FROM delete_queue)",
+            comment_unread(provider),
             sisters.join(",")
         ),
         [],
@@ -1001,7 +1016,7 @@ pub fn edition_checked(conn: &Connection, gallery_id: i64) -> Result<()> {
 /// weighing editions). Other links it has stay. Returns whether it was queued (not when
 /// another link is left, or the site isn't one the lookup searches).
 pub fn unlink_and_search(conn: &Connection, o: &OtherEdition, now_ms: i64) -> Result<bool> {
-    pandeh_core::db::remove_source(conn, o.gallery_id, &o.url)?;
+    unlink(conn, o.gallery_id, &o.url, true, now_ms)?;
     let linked: bool = conn.query_row(
         "SELECT source_url IS NOT NULL FROM galleries WHERE id=?1",
         [o.gallery_id],
@@ -2533,6 +2548,17 @@ pub(crate) fn apply(
             )?;
         }
     }
+    // Read again because a wrong link was taken off (see `unlink`): these take the place of
+    // that site's tags here, which were partly the wrong gallery's.
+    if !m.tags.is_empty() {
+        let relinked: Vec<String> = conn
+            .prepare_cached("SELECT site FROM lookup_queue WHERE gallery_id=?1 AND state='identified' AND detail=?2")?
+            .query_map(params![gallery_id, RELINKED], |r| r.get(0))?
+            .collect::<pandeh_core::rusqlite::Result<_>>()?;
+        if relinked.iter().any(|s| same_family(s, site)) {
+            drop_site_tags(conn, gallery_id, site)?;
+        }
+    }
     // Its chapters, whichever site's metadata it keeps: only the site that marks them says.
     if let Some(chapters) = &m.chapters {
         pandeh_core::chapters::set(conn, gallery_id, site, chapters, pandeh_core::now_ms())?;
@@ -2750,12 +2776,16 @@ pub fn step(
     settings: &Settings,
     cookie: Option<&str>,
 ) -> Result<Step> {
-    step_in(conn, provider, transport, clock, settings, cookie, true)
+    step_in(
+        conn, provider, transport, clock, settings, cookie, true, true,
+    )
 }
 
 /// `step`, and with `search` false only the metadata reads and page comparisons: for a site
 /// switched off for searching that still has galleries linked to it waiting to be read
 /// (a link the user chose, Refresh linked, the update check). Its searches wait.
+/// Without `background`, no uploader comments, favorite notes or chapters either.
+#[allow(clippy::too_many_arguments)]
 fn step_in(
     conn: &Connection,
     provider: &dyn Provider,
@@ -2764,7 +2794,9 @@ fn step_in(
     settings: &Settings,
     cookie: Option<&str>,
     search: bool,
+    background: bool,
 ) -> Result<Step> {
+    let background = search && background;
     let settings = settings.clone().clamped();
     // A slow site's own floor.
     let mut settings = settings;
@@ -2809,19 +2841,20 @@ fn step_in(
     let comparing = compare::waiting(conn, site)?;
     // Last of all, with nothing else to do: an uploader comment (a site off for searching
     // reads none). The setting and half the daily cap decide; see next_comment.
-    let comment = if search && pending == 0 && identified == 0 && comparing == 0 {
+    let comment = if background && pending == 0 && identified == 0 && comparing == 0 {
         next_comment(conn, provider, used, settings.cap())?
     } else {
         None
     };
     // Then, the same way, a favorite note (see next_note).
-    let note = if search && pending == 0 && identified == 0 && comparing == 0 && comment.is_none() {
-        next_note(conn, provider, cookie, used, settings.cap(), now)
-    } else {
-        None
-    };
+    let note =
+        if background && pending == 0 && identified == 0 && comparing == 0 && comment.is_none() {
+            next_note(conn, provider, cookie, used, settings.cap(), now)
+        } else {
+            None
+        };
     // Then a gallery's chapters (see next_chapters).
-    let chapters = if search
+    let chapters = if background
         && pending == 0
         && identified == 0
         && comparing == 0
@@ -3003,12 +3036,14 @@ fn step_in(
     // The background comment pass: the gallery's page, for the uploader's comment only.
     // Looked for once per gallery, found or not.
     if let Some((gallery, url)) = comment {
-        let mark = || {
+        let _on = L::on_gallery(gallery);
+        let mark_at = |at: i64| {
             conn.execute(
                 "UPDATE galleries SET comment_read_at=?2 WHERE id=?1",
-                params![gallery, now],
+                params![gallery, at],
             )
         };
+        let mark = || mark_at(now);
         match provider.gallery_pages(transport, cookie, &url, 0) {
             None => {
                 mark()?;
@@ -3022,6 +3057,48 @@ fn step_in(
                     )?;
                 }
                 mark()?;
+            }
+            // Gone from the site: nothing to put right, so not a warning.
+            Some(Err(Failure::Other(msg))) if msg == "HTTP 404" || msg == "HTTP 410" => {
+                spend(now + interval, 0)?;
+                let title: String = conn.query_row(
+                    "SELECT display_title FROM galleries WHERE id=?1",
+                    [gallery],
+                    |r| r.get(0),
+                )?;
+                let maybe_ex =
+                    provider.site() == ehentai::SITE && ehentai::on_exhentai(&url).is_some();
+                L::info(
+                    "lookup",
+                    format!(
+                        "{}: {title} is not on the site ({msg}), so its uploader comment can't be read{}",
+                        provider.name(),
+                        if maybe_ex {
+                            "; it is looked for on ExHentai when that is on"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+                mark_at(if maybe_ex { NOT_ON_EHENTAI } else { now })?;
+            }
+            // The connection, not the gallery: the same one again after a while.
+            Some(Err(Failure::Other(msg))) if !msg.starts_with("HTTP ") => {
+                let wait = if backoff == 0 {
+                    FIRST_BACKOFF_MS
+                } else {
+                    (backoff * 2).min(MAX_BACKOFF_MS)
+                };
+                L::warn(
+                    "lookup",
+                    format!(
+                        "{}: reading an uploader comment: {msg}; trying again in {} s",
+                        provider.name(),
+                        wait / 1000
+                    ),
+                );
+                spend(now + wait, wait)?;
+                return Ok(Step::BackedOff(wait));
             }
             Some(Err(Failure::Unreadable(msg) | Failure::Other(msg))) => {
                 spend(now + interval, 0)?;
@@ -3039,6 +3116,7 @@ fn step_in(
     // The background chapter pass: one gallery's chapters, read once (and again later for
     // one with none, see CHAPTERS_AGAIN_MS).
     if let Some((gallery, url)) = chapters {
+        let _on = L::on_gallery(gallery);
         match provider.chapter_marks(transport, cookie, &url) {
             None => {
                 conn.execute(
@@ -3203,10 +3281,11 @@ fn step_in(
                     .map(|a| a.iter().filter_map(candidate_from).collect())
                     .unwrap_or_default();
                 // "chosen": picked by the user; "refresh": re-read for a gallery already linked;
+                // RELINKED: the same, a wrong link beside it having been taken off;
                 // CHOSEN_VERSIONS: picked, with more pages than this copy (its versions are read).
                 let chosen = if detail == CHOSEN_VERSIONS {
                     Chosen::Versions
-                } else if detail == "chosen" || detail == "refresh" {
+                } else if detail == "chosen" || detail == "refresh" || detail == RELINKED {
                     Chosen::Yes
                 } else {
                     Chosen::No
@@ -3221,6 +3300,7 @@ fn step_in(
         };
         spend(now + interval, 0)?;
         for (g, list, pages, chosen, local, walk) in &parsed {
+            let _on = L::on_gallery(*g);
             let top = list.first();
             let found = top.and_then(|t| {
                 metas
@@ -3387,6 +3467,7 @@ fn step_in(
         [site],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
+    let _on = L::on_gallery(gallery);
     // Words of the AI check's own, for a gallery none of whose results was it.
     if let Some(mut a) = AiSearch::parse(&remote) {
         let words = a.left.first().map(|q| ai_words(q)).unwrap_or_default();
@@ -4051,13 +4132,27 @@ pub fn run_sites_reading(
     let cookies: Vec<Option<String>> = all.iter().map(|(p, _)| cookie(p.site())).collect();
     let settings: Vec<Settings> = all.iter().map(|(p, _)| settings(p.pace_key())).collect();
     let mut told: Vec<&str> = Vec::new();
+    // Sister sites take turns: they share one pace, so whichever comes first when its wait is
+    // over has the request, and the same one always first would leave the others none.
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    // What it is doing with nothing in the queue, counted again after each request.
+    let mut doing: Option<Option<String>> = None;
+    let mut background = false;
     loop {
         let mut ends: Ends = Vec::new();
         let mut wait: Option<i64> = None;
-        let mut worked = false;
-        for (i, (p, search)) in all.iter().enumerate() {
+        let mut asked: Vec<usize> = Vec::new();
+        for &i in &order {
+            let (p, search) = &all[i];
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 return Ok(all.iter().map(|(p, _)| (p.site(), Step::Wait(0))).collect());
+            }
+            // What is read in the background comes after what waits in a sister's queue too.
+            let mut background = true;
+            for (j, (sister, search)) in all.iter().enumerate() {
+                if j != i && sister.pace_key() == p.pace_key() {
+                    background &= !has_waiting(conn, sister.site(), *search)?;
+                }
             }
             let step = step_in(
                 conn,
@@ -4067,13 +4162,14 @@ pub fn run_sites_reading(
                 &settings[i],
                 cookies[i].as_deref(),
                 *search,
+                background,
             )?;
             // A site resumed while the others ran (a ban that ended) says its next stop again.
             if !matches!(step, Step::Halted(_)) {
                 told.retain(|s| *s != p.site());
             }
             match step {
-                Step::Searched | Step::Fetched(_) => worked = true,
+                Step::Searched | Step::Fetched(_) => asked.push(i),
                 Step::Wait(ms) | Step::BackedOff(ms) => wait = Some(wait.map_or(ms, |w| w.min(ms))),
                 end => {
                     if let (Step::Halted(why), false) = (&end, told.contains(&p.site())) {
@@ -4084,33 +4180,155 @@ pub fn run_sites_reading(
                 }
             }
         }
-        let waiting: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM lookup_queue WHERE state IN ('pending', 'identified')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if worked {
-            L::progress(if waiting > 0 {
-                format!("Online lookup: {waiting} galleries waiting")
-            } else {
-                "Online lookup: reading uploader comments".to_string()
+        if !asked.is_empty() {
+            doing = None;
+        }
+        let mut queued = false;
+        let mut comparing = false;
+        for (p, search) in &all {
+            queued |= has_waiting(conn, p.site(), *search)?;
+            comparing |= compare::waiting(conn, p.site())? > 0;
+        }
+        let what = if queued {
+            let waiting: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM lookup_queue WHERE state IN ('pending', 'identified')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            format!("{waiting} galleries waiting")
+        } else if comparing {
+            "comparing pages with the site's".to_string()
+        } else {
+            let next = doing.get_or_insert_with(|| {
+                let sites: Vec<_> = all
+                    .iter()
+                    .zip(settings.iter().zip(&cookies))
+                    .map(|((p, _), (s, c))| (*p, s.cap(), c.is_some()))
+                    .collect();
+                background_doing(conn, &sites, clock.now_ms())
             });
+            // Nobody waits for this. (Kept so at its end, with nothing left to read.)
+            background |= next.is_some();
+            next.clone().unwrap_or_else(|| "finishing".into())
+        };
+        background &= !queued && !comparing;
+        L::in_background(background);
+        if !asked.is_empty() {
+            order.sort_by_key(|i| asked.contains(i));
+            L::progress(format!("Online lookup: {what}"));
             continue;
         }
         if let Some(ms) = wait.filter(|ms| *ms >= 2000) {
             L::progress(format!(
-                "Online lookup: {waiting} galleries waiting, next request in {} s",
+                "Online lookup: {what}, next request in {} s",
                 ms / 1000
             ));
         }
         match wait {
             // Sleep in short slices so a cancel is noticed quickly.
             Some(ms) => clock.sleep_ms(ms.min(1000)),
-            None => return Ok(ends),
+            None => {
+                // In the order the sites were given.
+                ends.sort_by_key(|e| all.iter().position(|(p, _)| p.site() == e.0));
+                return Ok(ends);
+            }
         }
     }
+}
+
+/// Something read in the background while the queue is empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Background {
+    Comments,
+    Notes,
+    Chapters,
+}
+
+impl Background {
+    pub fn label(self) -> &'static str {
+        match self {
+            Background::Comments => "uploader comments",
+            Background::Notes => "favorite notes",
+            Background::Chapters => "Koakuma's chapters",
+        }
+    }
+}
+
+/// What a run would read in the background on this site next, by the settings, with this many
+/// requests allowed a day (`i64::MAX`: whatever today's count is). In the order `step_in` goes by.
+pub fn background_next(
+    conn: &Connection,
+    provider: &dyn Provider,
+    cap: i64,
+    signed_in: bool,
+    now_ms: i64,
+) -> Option<Background> {
+    let used = conn
+        .query_row(
+            "SELECT used_today FROM lookup_sites WHERE site=?1 AND day=?2",
+            params![provider.pace_key(), now_ms.div_euclid(86_400_000)],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let notes = || {
+        signed_in
+            && used < cap / 2
+            && pandeh_core::db::get_setting(conn, NOTES_SETTING).as_deref() == Some("1")
+            && notes_left(conn, provider, now_ms).is_ok_and(|n| n > 0)
+    };
+    if matches!(next_comment(conn, provider, used, cap), Ok(Some(_))) {
+        Some(Background::Comments)
+    } else if notes() {
+        Some(Background::Notes)
+    } else if matches!(
+        next_chapters(conn, provider, used, cap, now_ms),
+        Ok(Some(_))
+    ) {
+        Some(Background::Chapters)
+    } else {
+        None
+    }
+}
+
+/// What a run on these sites (each with its requests allowed a day, and whether it is signed
+/// in to) reads in the background, and how much of it is left. `None`: nothing.
+pub fn background_doing(
+    conn: &Connection,
+    sites: &[(&dyn Provider, i64, bool)],
+    now_ms: i64,
+) -> Option<String> {
+    let (what, p) = sites.iter().find_map(|(p, cap, signed_in)| {
+        Some((background_next(conn, *p, *cap, *signed_in, now_ms)?, *p))
+    })?;
+    let left = match what {
+        Background::Comments => comments_left(conn, p).unwrap_or(0),
+        Background::Chapters => chapters_left(conn, p, now_ms).unwrap_or(0),
+        // A list read by the page: how many there are isn't known.
+        Background::Notes => 0,
+    };
+    let left = if left > 0 {
+        format!(" ({left} left)")
+    } else {
+        String::new()
+    };
+    Some(format!("reading {}{left}", what.label()))
+}
+
+/// Whether galleries wait in a site's queue for something a run would do now.
+fn has_waiting(conn: &Connection, site: &str, search: bool) -> Result<bool> {
+    let states = if search {
+        "'pending', 'identified'"
+    } else {
+        "'identified'"
+    };
+    let queued: bool = conn
+        .prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 FROM lookup_queue WHERE site=?1 AND state IN ({states}) AND {NOT_MARKED})"
+        ))?
+        .query_row([site], |r| r.get(0))?;
+    Ok(queued || compare::waiting(conn, site)? > 0)
 }
 
 /// A match waiting for the user's decision.
@@ -4485,6 +4703,145 @@ pub fn link_instead(
     )?;
     pandeh_core::internal::reviewed(conn, review.gallery_id, false)?;
     link_by_hand(conn, review.gallery_id, url, fetch, now_ms)
+}
+
+/// A queue entry reading the link a gallery has left, after a wrong one was taken off: its
+/// tags replace that site's rather than joining them.
+const RELINKED: &str = "relinked";
+
+/// Two sites whose metadata is one and the same (E-Hentai and ExHentai).
+fn same_family(a: &str, b: &str) -> bool {
+    a == b || (site_rank(a) != usize::MAX && site_rank(a) == site_rank(b))
+}
+
+/// Take off the tags a gallery has from `site` (or its sister site), with the event its title
+/// there gave; the folder name's own event comes back. Tags the user added stay.
+fn drop_site_tags(conn: &Connection, gallery_id: i64, site: &str) -> Result<()> {
+    let sites: Vec<String> = conn
+        .prepare_cached(
+            "SELECT DISTINCT site FROM gallery_tags WHERE gallery_id=?1 AND source=0 AND site<>''",
+        )?
+        .query_map([gallery_id], |r| r.get(0))?
+        .collect::<pandeh_core::rusqlite::Result<_>>()?;
+    for s in sites.iter().filter(|s| same_family(s, site)) {
+        conn.execute(
+            "DELETE FROM gallery_tags WHERE gallery_id=?1 AND source=0 AND site=?2
+               AND tag_id NOT IN (SELECT id FROM tags WHERE namespace='internal')",
+            params![gallery_id, s],
+        )?;
+    }
+    conn.execute(
+        "DELETE FROM gallery_tags WHERE gallery_id=?1 AND source=0
+           AND tag_id IN (SELECT id FROM tags WHERE namespace=?2)",
+        params![gallery_id, meta::EVENT],
+    )?;
+    let folder: String = conn.query_row(
+        "SELECT folder_name FROM galleries WHERE id=?1",
+        [gallery_id],
+        |r| r.get(0),
+    )?;
+    for (ns, name) in meta::parse_folder_name(&folder).tags {
+        if ns == meta::EVENT {
+            tags::add(conn, gallery_id, &ns, &name, tags::SOURCE_IMPORTED)?;
+        }
+    }
+    Ok(())
+}
+
+/// Take a link off a gallery, and with it what came from there: `remove_source` alone leaves
+/// the wrong gallery's tags behind. With another link left to that site, the two galleries'
+/// tags can't be told apart, so (with `fetch`) that one is queued to be read again and its
+/// tags take their place then; with none left there they go now. The same gallery still
+/// linked at its other address (e-hentai.org, exhentai.org) keeps everything. Returns
+/// whether a link was queued to be read.
+pub fn unlink(
+    conn: &Connection,
+    gallery_id: i64,
+    url: &str,
+    fetch: bool,
+    now_ms: i64,
+) -> Result<bool> {
+    let (mut gone, left): (Vec<_>, Vec<_>) = pandeh_core::db::sources(conn, gallery_id)?
+        .into_iter()
+        .partition(|(u, _)| u == url);
+    let site = gone.pop().map(|s| s.1).unwrap_or_default();
+    let (owner, main, folder, title_source): (String, bool, String, i64) = conn.query_row(
+        "SELECT meta_site, source_url IS ?2, folder_name, title_source FROM galleries WHERE id=?1",
+        params![gallery_id, url],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let there: Vec<&(String, String)> = left
+        .iter()
+        .filter(|(_, s)| !site.is_empty() && same_family(s, &site))
+        .collect();
+    let id = |u: &str| recognise(u).map(|(_, c)| c.id);
+    let same_gallery = there
+        .iter()
+        .any(|(u, _)| u == url || (id(u).is_some() && id(u) == id(url)));
+    if site.is_empty() || same_gallery {
+        pandeh_core::db::remove_source(conn, gallery_id, url)?;
+        return Ok(false);
+    }
+    // The uploader's comment came from the main link.
+    if main && same_family(&owner, &site) {
+        conn.execute(
+            "UPDATE galleries SET description='', comment_read_at=0 WHERE id=?1",
+            [gallery_id],
+        )?;
+    }
+    if there.is_empty() {
+        drop_site_tags(conn, gallery_id, &site)?;
+        if same_family(&owner, &site) {
+            conn.execute(
+                "UPDATE galleries SET meta_site='', site_title='', site_title_jpn='', site_pages=0,
+                        site_rating=0, site_rating_at=0, site_size=0 WHERE id=?1",
+                [gallery_id],
+            )?;
+            if title_source == 0 {
+                conn.execute(
+                    "UPDATE galleries SET display_title=?2 WHERE id=?1",
+                    params![
+                        gallery_id,
+                        meta::parse_folder_name(&folder).title.unwrap_or(folder)
+                    ],
+                )?;
+            }
+        }
+    }
+    pandeh_core::db::remove_source(conn, gallery_id, url)?;
+    // Its favorite category there, and its place among that gallery's versions.
+    if pandeh_core::chain::gallery_ids(url).is_some() {
+        pandeh_core::chain::forget(conn, gallery_id)?;
+        conn.execute(
+            "DELETE FROM gallery_tags WHERE gallery_id=?1 AND source=0 AND tag_id IN (SELECT id FROM tags WHERE namespace=?2)",
+            params![gallery_id, FAVORITE_NS],
+        )?;
+        for (gid, _) in left
+            .iter()
+            .filter_map(|(u, _)| pandeh_core::chain::gallery_ids(u))
+        {
+            sync_favorite_tags(conn, gid)?;
+        }
+    }
+    // Chosen, and not read yet: reading it now would link it again.
+    conn.execute(
+        "DELETE FROM lookup_queue WHERE gallery_id=?1 AND site=?2 AND state='identified'",
+        params![gallery_id, site],
+    )?;
+    let next = there
+        .into_iter()
+        .chain(left.iter())
+        .find_map(|(u, _)| recognise(u));
+    let Some((p, c)) = next.filter(|_| fetch) else {
+        return Ok(false);
+    };
+    let remote = Value::Array(vec![candidate_json(&c)]).to_string();
+    conn.execute(
+        "INSERT INTO lookup_queue(gallery_id, site, state, remote, detail, queued_at, updated_at) VALUES (?1, ?2, 'identified', ?3, ?5, ?4, ?4)
+         ON CONFLICT(gallery_id, site) DO UPDATE SET state='identified', remote=?3, detail=?5, attempts=0, then_sites='', updated_at=?4",
+        params![gallery_id, p.site(), remote, now_ms, RELINKED],
+    )?;
+    Ok(true)
 }
 
 /// Which site a link belongs to and the gallery it points at, if any site knows it.

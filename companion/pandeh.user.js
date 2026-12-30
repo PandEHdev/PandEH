@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         PandEH companion
 // @namespace    pandeh
-// @version      1.69
+// @version      1.70
+// @icon         __PANDEH_ICON__
 // @description  Sends the gallery you are looking at to PandEH on this computer, so downloads link up and get their tags without PandEH searching the site.
 // @match        https://e-hentai.org/*
 // @match        https://exhentai.org/*
@@ -23,7 +24,7 @@
 // ==/UserScript==
 
 // Installed from PandEH (Settings → Browser companion), which fills in the
-// port and key below. Only this computer is ever contacted, and only the
+// port and key below, and its icon above. Only this computer is ever contacted, and only the
 // gallery's own data is sent: link, titles, category, page count, tags, ratings (and, on
 // Apply Changes in the favorites popup, that gallery's favorite note). The one exception is
 // Send sign-in to PandEH, on your click in the userscript manager's menu.

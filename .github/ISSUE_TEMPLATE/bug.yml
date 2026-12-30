@@ -32,7 +32,7 @@ body:
     attributes:
       label: Problem report
       description: >-
-        Click the status bar at the bottom of PandEH to open the Activity log, keep "Leave out
+        Click the status bar at the bottom of PandEH to open the Activity log, keep "Anonymize
         gallery data" ticked, click "Copy a problem report" and paste it here. Read it through
         before you send it.
       render: text

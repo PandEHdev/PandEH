@@ -109,6 +109,7 @@ pub fn delete_gallery(
     root: &Path,
     mode: DeleteMode,
 ) -> Result<()> {
+    let _on = crate::log::on_gallery(gallery_id);
     let rel: String = conn.query_row(
         "SELECT path FROM galleries WHERE id=?1",
         [gallery_id],

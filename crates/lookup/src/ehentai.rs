@@ -77,6 +77,15 @@ pub static EXHENTAI: EHentai = EHentai {
     sign_in: true,
 };
 
+/// The same gallery's page on ExHentai, for an E-Hentai link: it has every gallery E-Hentai has,
+/// under the same number and token, and those E-Hentai answers with "not found" since it no
+/// longer shows them there.
+pub fn on_exhentai(url: &str) -> Option<String> {
+    let rest = url.strip_prefix(EHENTAI.base)?;
+    rest.starts_with("g/")
+        .then(|| format!("{}{rest}", EXHENTAI.base))
+}
+
 fn url_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -1058,10 +1067,13 @@ impl Provider for EHentai {
     ) -> Option<Result<GalleryPages, Failure>> {
         let (_, c) =
             crate::recognise(url).filter(|(prov, _)| prov.pace_key() == self.pace_key())?;
+        let page = on_exhentai(&c.url)
+            .filter(|_| self.site == EX_SITE)
+            .unwrap_or_else(|| c.url.clone());
         let page_url = if p == 0 {
-            c.url.clone()
+            page
         } else {
-            format!("{}?p={p}", c.url)
+            format!("{page}?p={p}")
         };
         let r = match t.get(&page_url, cookie) {
             Ok(r) => r,

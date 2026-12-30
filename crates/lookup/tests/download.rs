@@ -748,6 +748,15 @@ fn a_gallery_downloads_image_by_image_and_stops_at_70_percent_of_the_image_limit
         .unwrap(),
         id
     );
+    let next = download::add_images(
+        &conn,
+        "https://e-hentai.org/g/17/abc7/",
+        "[Circle] Seventeen",
+        "",
+        "",
+        false,
+    )
+    .unwrap();
     mgr.wake();
     let row = || {
         download::list(&conn)
@@ -756,11 +765,23 @@ fn a_gallery_downloads_image_by_image_and_stops_at_70_percent_of_the_image_limit
             .find(|r| r.id == id)
             .unwrap()
     };
-    wait_for("the download to stop at the ceiling", || {
-        row().state == "failed"
+    wait_for("the download to pause at the ceiling", || {
+        row().state == "paused"
     });
     let r = row();
-    assert!(r.by_images);
+    // Not a failure: it goes on by itself.
+    assert!(r.by_images && r.resting());
+    // The one waiting behind it rests too, without asking the site for anything.
+    let waiting = download::list(&conn).unwrap().remove(1);
+    assert!(waiting.id == next && waiting.resting());
+    assert!(!srv
+        .ranges
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.0.contains("/g/17/")));
+    conn.execute("DELETE FROM downloads WHERE id=?1", [next])
+        .unwrap();
     assert!(r.error.contains("70%"), "{}", r.error);
     // Two pictures kept for the retry; My Home read once.
     let work = dir.join(format!("[Circle] Seven.{id}.images"));
@@ -775,17 +796,40 @@ fn a_gallery_downloads_image_by_image_and_stops_at_70_percent_of_the_image_limit
     };
     assert_eq!(homes(), 1);
 
-    // Room again (as later in the day): the retry fetches only the third, without reading My Home.
-    let day = pandeh_core::now_ms().div_euclid(86_400_000);
+    // Kept paused by hand, it is like any other paused one; so is what a start without
+    // resuming finds.
+    mgr.pause(&conn, id).unwrap();
+    assert!(row().state == "paused" && !row().resting());
+    // An hour on it goes on by itself; one that a version before 1.3.0 stopped does too.
+    conn.execute(
+        "UPDATE downloads SET error='paused at 70% of the image limit' WHERE id=?1",
+        [id],
+    )
+    .unwrap();
+    // Ten minutes on My Home says less than PandEH counted: it is read before stopping again,
+    // and the retry fetches only the third.
+    let ago = pandeh_core::now_ms() - 10 * 60_000;
     db::set_setting(
         &conn,
         "image_quota",
-        &format!("{day},100,50000,{},0", pandeh_core::now_ms()),
+        &format!("34998,50000,{ago},36000,{ago},1002"),
     )
     .unwrap();
-    mgr.resume(&conn, id).unwrap();
-    wait_for("the download to finish", || row().state == "done");
-    assert_eq!(homes(), 1);
+    srv.files
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|f| f.0.ends_with("/home.php"))
+        .unwrap()
+        .1 = b"<p>You are currently at <strong>23,658</strong> towards your account limit of <strong>50,000</strong>.</p>".to_vec();
+    db::set_setting(
+        &conn,
+        "image_rest_until",
+        &pandeh_core::now_ms().to_string(),
+    )
+    .unwrap();
+    wait_for("the download to go on and finish", || row().state == "done");
+    assert_eq!(homes(), 2);
     let got = |u: &str| {
         srv.ranges
             .lock()
@@ -810,9 +854,9 @@ fn a_gallery_downloads_image_by_image_and_stops_at_70_percent_of_the_image_limit
         .map(|i| zip.by_index(i).unwrap().name().unwrap().to_string())
         .collect();
     assert_eq!(names, ["scan_01.jpg", "scan_02.jpg", "scan_03.jpg"]);
-    // Counted: three pictures since My Home was read for the retry's figures.
-    let q = db::get_setting(&conn, "image_quota").unwrap();
-    assert!(q.ends_with(",1"), "{q}");
+    // Counted from what My Home said then: one picture since.
+    let q = download::Quota::lately(&conn).unwrap();
+    assert_eq!((q.home, q.max, q.hits), (23_658.0, 50_000.0, 1.0));
     drop(mgr);
     closed_in_the_middle_a_big_image_download_carries_on_where_it_was();
     odd_names_keep_the_page_order_and_a_broken_server_is_passed_over();
@@ -1063,6 +1107,7 @@ fn signed_out_an_image_download_stops_at_the_sites_limit_picture() {
 /// Two galleries image by image, with room for three downloads at once: still one at a
 /// time (run last, after the cases above: they share process-wide test settings).
 fn image_downloads_go_one_at_a_time() {
+    a_gallery_only_exhentai_shows_is_read_there();
     std::env::set_var("PANDEH_IMAGE_GAP_MS", "60");
     std::env::set_var("PANDEH_TEST_SESSION", "");
     let tmp = tempfile::tempdir().unwrap();
@@ -1235,8 +1280,7 @@ fn originals_when_chosen_cost_by_size() {
         .collect();
     assert_eq!(names, ["scan_01.png", "scan_02.jpg"]);
     // 3 hits for the original, 1 for the picture shown.
-    let q = db::get_setting(&conn, "image_quota").unwrap();
-    assert!(q.ends_with(",4"), "{q}");
+    assert_eq!(download::Quota::lately(&conn).unwrap().hits, 4.0);
     assert_eq!(download::original_cost(300 * 1024), 3.0);
     assert_eq!(download::original_cost(10), 1.0);
 }
@@ -1357,6 +1401,136 @@ fn an_ip_limited_account_is_counted_and_a_ban_says_how_far() {
     );
     drop(mgr);
     image_downloads_go_one_at_a_time();
+}
+
+/// Run in the chain above (process-wide test settings).
+fn a_gallery_only_exhentai_shows_is_read_there() {
+    std::env::set_var("PANDEH_IMAGE_GAP_MS", "1");
+    std::env::set_var(
+        "PANDEH_TEST_SESSION",
+        "ipb_member_id=1; ipb_pass_hash=x; igneous=y",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("index.db");
+    let conn = db::open(&path).unwrap();
+    let srv = server(Duration::ZERO);
+    srv.files.lock().unwrap().extend([
+        ("https://e-hentai.org/home.php".to_string(), b"<p>You are currently at <strong>0</strong> towards your account limit of <strong>50,000</strong>.</p>".to_vec(), 200),
+        ("https://exhentai.org/g/41/abc41/".to_string(), b"<p class=\"gpc\">Showing 1 - 1 of 1 images</p><div id=\"gdt\"><a href=\"https://exhentai.org/s/d1c2c3c4c1/41-1\"><div><div title=\"Page 1: 1.jpg\" style=\"x\"></div></div></a></div>".to_vec(), 200),
+        ("https://exhentai.org/s/d1c2c3c4c1/41-1".to_string(), b"<img id=\"img\" src=\"https://h.hath.network/41/1.jpg\">".to_vec(), 200),
+        ("https://h.hath.network/41/1.jpg".to_string(), picture(1), 200),
+    ]);
+    let mgr = Manager::start(
+        path.clone(),
+        srv.clone(),
+        Settings {
+            dir: tmp.path().join("downloads"),
+            ..Settings::default()
+        },
+        true,
+        |_| {},
+    )
+    .unwrap();
+    let url = "https://e-hentai.org/g/41/abc41/";
+    download::add_images(&conn, url, "Forty-one", "", "", false).unwrap();
+    mgr.wake();
+    let row = || download::list(&conn).unwrap().remove(0);
+    wait_for("the one on ExHentai to finish", || {
+        ["done", "failed"].contains(&row().state.as_str())
+    });
+    assert_eq!((row().state.as_str(), row().error.as_str()), ("done", ""));
+    // Still the gallery it was asked for as.
+    assert_eq!(row().gallery_url, url);
+}
+
+#[test]
+fn downloads_a_version_before_stopped_at_the_ceiling_go_on_unless_resuming_is_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("index.db");
+    let conn = db::open(&path).unwrap();
+    let id = download::add_images(
+        &conn,
+        "https://e-hentai.org/g/77/abc7/",
+        "Lantern Festival",
+        "",
+        "",
+        false,
+    )
+    .unwrap();
+    let row = || download::list(&conn).unwrap().remove(0);
+    let start = |resume: bool| {
+        Manager::start(
+            path.clone(),
+            server(Duration::ZERO),
+            Settings::default(),
+            resume,
+            |_| {},
+        )
+        .unwrap()
+    };
+    let set = |state: &str, error: &str| {
+        conn.execute(
+            "UPDATE downloads SET state=?2, error=?3 WHERE id=?1",
+            (id, state, error),
+        )
+        .unwrap();
+    };
+    let old = "stopped at 70% of the image limit, as PandEH counts it (about 35054 of 50000)";
+    // It is tried again. No gallery link any more, so that it ends before a sign-in is looked for.
+    conn.execute(
+        "UPDATE downloads SET url='https://example.com/77' WHERE id=?1",
+        [id],
+    )
+    .unwrap();
+    set("failed", old);
+    let mgr = start(true);
+    wait_for("the old one to be tried again", || {
+        row().error.contains("not a gallery link")
+    });
+    drop(mgr);
+    // Not resuming at the start: resting ones wait for the user as well.
+    set("paused", "paused at 70% of the image limit");
+    assert!(row().resting());
+    drop(start(false));
+    assert!(row().state == "paused" && !row().resting());
+}
+
+#[test]
+fn the_image_limits_count_falls_for_pictures_fetched_since_my_home_was_read_too() {
+    let start = 1_800_000_000_000;
+    let hour = 60 * 60_000;
+    let mut q = download::Quota {
+        home: 0.0,
+        max: 50_000.0,
+        home_at: start,
+        level: 0.0,
+        level_at: start,
+        hits: 0.0,
+    };
+    q.add(600.0, start + hour);
+    // 180 an hour, also with nothing used when My Home was read; never below nothing.
+    assert_eq!(q.now(start + 2 * hour), 420.0);
+    q.add(30.0, start + 2 * hour);
+    assert_eq!((q.now(start + 2 * hour), q.hits), (450.0, 630.0));
+    assert_eq!(q.now(start + 24 * hour), 0.0);
+    // My Home is read again every half hour, and before stopping unless it just was.
+    let q = download::Quota {
+        level_at: start,
+        ..q
+    };
+    let min = 60_000;
+    assert!(!q.due(start + 29 * min, 70) && q.due(start + 30 * min, 70));
+    let full = download::Quota {
+        level: 40_000.0,
+        ..q
+    };
+    assert!(!full.due(start + 4 * min, 70) && full.due(start + 5 * min, 70));
+    // The count kept by 1.2.0 and before never fell: My Home is read instead.
+    let tmp = tempfile::tempdir().unwrap();
+    let conn = db::open(&tmp.path().join("index.db")).unwrap();
+    let now = pandeh_core::now_ms();
+    db::set_setting(&conn, "image_quota", &format!("20000,0,50000,{now},35054")).unwrap();
+    assert_eq!(download::Quota::lately(&conn), None);
 }
 
 #[test]

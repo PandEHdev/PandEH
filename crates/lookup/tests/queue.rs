@@ -1355,6 +1355,124 @@ fn uploader_comments_are_read_last_only_when_chosen_and_within_half_the_cap() {
     assert_eq!(pandeh_lookup::comments_left(&conn, &EHENTAI).unwrap(), 1);
 }
 
+/// The made-up site with a connection that fails at first, and an e-hentai.org without the
+/// galleries that only ExHentai still shows.
+struct OnlyOnExHentai<'a> {
+    site: FakeSite<'a>,
+    offline: Cell<u32>,
+    asked: RefCell<Vec<String>>,
+}
+
+impl Transport for OnlyOnExHentai<'_> {
+    fn get(&self, url: &str, cookie: Option<&str>) -> anyhow::Result<Response> {
+        self.asked.borrow_mut().push(url.to_string());
+        if self.offline.get() > 0 {
+            self.offline.set(self.offline.get() - 1);
+            anyhow::bail!("io: No such host is known. (os error 11001)");
+        }
+        if url.starts_with("https://e-hentai.org/g/") {
+            return Ok(Response {
+                retry_after: None,
+                status: 404,
+                body: String::new(),
+            });
+        }
+        self.site.get(url, cookie)
+    }
+
+    fn post_json(&self, url: &str, body: &str, cookie: Option<&str>) -> anyhow::Result<Response> {
+        self.site.post_json(url, body, cookie)
+    }
+}
+
+#[test]
+fn an_uploader_comment_is_read_on_exhentai_and_again_after_the_connection_dropped() {
+    let clock = FakeClock(Cell::new(1_700_000_000_000));
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("index.db");
+    let conn = db::open(&path).unwrap();
+    let ids = library(&conn, 2);
+    // The second is gone from both sites.
+    for (g, gid) in ids.iter().zip([1, 2]) {
+        let url = format!("https://e-hentai.org/g/{gid}/abc{gid}/");
+        db::add_source(&conn, *g, &url, SITE).unwrap();
+    }
+    db::set_setting(&conn, pandeh_lookup::COMMENTS_SETTING, "1").unwrap();
+    let site = OnlyOnExHentai {
+        site: FakeSite::new(&clock),
+        offline: Cell::new(2),
+        asked: RefCell::default(),
+    };
+    site.site
+        .lists
+        .borrow_mut()
+        .push((1, vec![("0123456789".into(), "01.jpg".into())]));
+    let run = |site: &OnlyOnExHentai| {
+        pandeh_lookup::run_sites(
+            &conn,
+            &[&EXHENTAI],
+            site,
+            &clock,
+            &|_| Settings::default(),
+            &|_| Some("made up".into()),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    };
+    run(&site);
+    let comment = |id: i64| -> String {
+        conn.query_row("SELECT description FROM galleries WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(comment(ids[0]), "Translated by someone\nEnjoy");
+    assert_eq!(comment(ids[1]), "");
+    assert_eq!(pandeh_lookup::comments_left(&conn, &EXHENTAI).unwrap(), 0);
+    // The last added first: twice in vain, then for good, then the other.
+    let (one, two) = (
+        "https://exhentai.org/g/1/abc1/",
+        "https://exhentai.org/g/2/abc2/",
+    );
+    assert_eq!(*site.asked.borrow(), [two, two, two, one]);
+
+    // Read as E-Hentai, one it doesn't have is left for ExHentai.
+    conn.execute("UPDATE galleries SET description='', comment_read_at=0", [])
+        .unwrap();
+    pandeh_lookup::run_sites(
+        &conn,
+        &[&EHENTAI],
+        &site,
+        &clock,
+        &|_| Settings::default(),
+        &|_| None,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let left = |p| pandeh_lookup::comments_left(&conn, p).unwrap();
+    assert_eq!((left(&EHENTAI), left(&EXHENTAI)), (0, 2));
+    run(&site);
+    assert_eq!(comment(ids[0]), "Translated by someone\nEnjoy");
+    assert_eq!(left(&EXHENTAI), 0);
+
+    // One noted as having none by a version before 1.3.0 is looked for once more, only once.
+    let forget = || {
+        conn.execute("UPDATE galleries SET description=''", [])
+            .unwrap()
+    };
+    forget();
+    db::set_setting(&conn, "comments_on_exhentai_v1", "1").unwrap();
+    drop(db::open(&path).unwrap());
+    assert_eq!(pandeh_lookup::comments_left(&conn, &EXHENTAI).unwrap(), 0);
+    conn.execute(
+        "DELETE FROM settings WHERE key='comments_on_exhentai_v1'",
+        [],
+    )
+    .unwrap();
+    drop(db::open(&path).unwrap());
+    assert_eq!(pandeh_lookup::comments_left(&conn, &EXHENTAI).unwrap(), 2);
+}
+
 #[test]
 fn a_newer_version_downloaded_marks_the_copy_it_replaces_for_deletion() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1537,6 +1655,118 @@ fn a_site_off_for_searching_still_reads_galleries_linked_to_it() {
     );
     let st = pandeh_lookup::status(&conn, &EHENTAI).unwrap();
     assert_eq!((st.pending, st.identified, st.done), (2, 0, 1), "{st:?}");
+}
+
+#[test]
+fn background_reading_does_not_keep_a_sister_sites_queue_waiting() {
+    let clock = FakeClock(Cell::new(1_700_000_000_000));
+    let site = FakeSite::new(&clock);
+    let conn = db::open_in_memory().unwrap();
+    let ids = library(&conn, 4);
+    db::set_setting(&conn, pandeh_lookup::COMMENTS_SETTING, "1").unwrap();
+    // Three whose uploader comments could be read, and one on E-Hentai (off for searching)
+    // waiting to have its metadata read.
+    for (n, id) in ids[..3].iter().enumerate() {
+        let url = format!("https://exhentai.org/g/{0}/abc{0}/", n + 11);
+        db::add_source(&conn, *id, &url, EX_SITE).unwrap();
+    }
+    pandeh_lookup::link_by_hand(
+        &conn,
+        ids[3],
+        "https://e-hentai.org/g/3/abc3/",
+        true,
+        clock.now_ms(),
+    )
+    .unwrap();
+    let never = AtomicBool::new(false);
+    pandeh_lookup::run_sites_reading(
+        &conn,
+        &[&EXHENTAI],
+        &[&EHENTAI],
+        &site,
+        &clock,
+        &|_| Settings::default(),
+        &|_| Some("made up".into()),
+        &never,
+        &|_, _| {},
+    )
+    .unwrap();
+    let log = site.log.borrow();
+    let kinds: Vec<&str> = log.iter().map(|r| r.1).collect();
+    assert!(kinds.len() > 1, "{kinds:?}");
+    assert_eq!(kinds[0], "api", "the queue first: {kinds:?}");
+    assert_eq!(
+        pandeh_lookup::status(&conn, &EHENTAI).unwrap().identified,
+        0
+    );
+}
+
+#[test]
+fn with_an_empty_queue_it_says_what_it_reads_in_the_background() {
+    let conn = db::open_in_memory().unwrap();
+    let ids = library(&conn, 3);
+    for (n, id) in ids.iter().enumerate() {
+        let url = format!("https://exhentai.org/g/{0}/abc{0}/", n + 11);
+        db::add_source(&conn, *id, &url, EX_SITE).unwrap();
+    }
+    let sites: [(&dyn pandeh_lookup::Provider, i64, bool); 1] = [(&EXHENTAI, i64::MAX, false)];
+    let doing = || pandeh_lookup::background_doing(&conn, &sites, 1_700_000_000_000);
+    // Off unless chosen.
+    assert_eq!(doing(), None);
+    db::set_setting(&conn, pandeh_lookup::COMMENTS_SETTING, "1").unwrap();
+    assert_eq!(
+        doing().as_deref(),
+        Some("reading uploader comments (3 left)")
+    );
+    conn.execute(
+        "UPDATE galleries SET comment_read_at=1600000000000 WHERE id=?1",
+        [ids[0]],
+    )
+    .unwrap();
+    assert!(doing().unwrap().ends_with("(2 left)"));
+    // Half the day's requests used up: nothing now, though some are left.
+    conn.execute(
+        "INSERT OR REPLACE INTO lookup_sites(site, day, used_today) VALUES (?1, ?2, 50)",
+        pandeh_core::rusqlite::params![
+            pandeh_lookup::Provider::pace_key(&EXHENTAI),
+            1_700_000_000_000i64 / 86_400_000
+        ],
+    )
+    .unwrap();
+    let next =
+        |cap| pandeh_lookup::background_next(&conn, &EXHENTAI, cap, false, 1_700_000_000_000);
+    assert_eq!(next(100), None);
+    assert_eq!(next(i64::MAX), Some(pandeh_lookup::Background::Comments));
+}
+
+#[test]
+fn a_queue_is_asked_for_and_what_is_read_after_it_is_not() {
+    for comments in [false, true] {
+        let clock = FakeClock(Cell::new(1_700_000_000_000));
+        let site = FakeSite::new(&clock);
+        let conn = db::open_in_memory().unwrap();
+        let ids = library(&conn, 2);
+        db::add_source(&conn, ids[0], "https://exhentai.org/g/11/abc11/", EX_SITE).unwrap();
+        if comments {
+            db::set_setting(&conn, pandeh_lookup::COMMENTS_SETTING, "1").unwrap();
+        }
+        pandeh_lookup::enqueue(&conn, &[EX_SITE], &ids[1..], clock.now_ms()).unwrap();
+        let running = pandeh_core::log::begin("lookup", "Online lookup");
+        pandeh_lookup::run_sites_reading(
+            &conn,
+            &[&EXHENTAI],
+            &[],
+            &site,
+            &clock,
+            &|_| Settings::default(),
+            &|_| Some("made up".into()),
+            &AtomicBool::new(false),
+            &|_, _| {},
+        )
+        .unwrap();
+        // The end of a queue is news; that of reading in the background isn't.
+        assert_eq!(running.is_background(), comments);
+    }
 }
 
 #[test]
@@ -1969,6 +2199,71 @@ fn a_link_entered_by_hand_is_kept_and_its_tags_fetched() {
 }
 
 #[test]
+fn a_wrong_link_taken_off_takes_its_tags_with_it() {
+    let clock = FakeClock(Cell::new(1_700_000_000_000));
+    let site = FakeSite::new(&clock);
+    let conn = db::open_in_memory().unwrap();
+    let ids = library(&conn, 2);
+    let g = ids[0];
+    let url = |n: i64| format!("https://e-hentai.org/g/{n}/abc{n:x}/");
+    let labels = || -> Vec<String> {
+        tags::for_gallery(&conn, g)
+            .unwrap()
+            .iter()
+            .map(|t| t.label())
+            .collect()
+    };
+    let has = |l: &str| labels().iter().any(|t| t == l);
+    let never = AtomicBool::new(false);
+    let read = || {
+        pandeh_lookup::run(
+            &conn,
+            &EHENTAI,
+            &site,
+            &clock,
+            &Settings::default(),
+            None,
+            &never,
+        )
+        .unwrap()
+    };
+    // Matched to the wrong one, with a tag of the user's own beside its tags.
+    pandeh_lookup::link_by_hand(&conn, g, &url(2), true, clock.now_ms()).unwrap();
+    read();
+    tags::add(&conn, g, "", "mine", tags::SOURCE_USER).unwrap();
+    assert!(has("artist:artist 2"));
+    // The right one added first, then the wrong one taken off: read again, tags replaced.
+    pandeh_lookup::link_by_hand(&conn, g, &url(1), true, clock.now_ms()).unwrap();
+    read();
+    assert!(has("artist:artist 1") && has("artist:artist 2"));
+    assert!(pandeh_lookup::unlink(&conn, g, &url(2), true, clock.now_ms()).unwrap());
+    assert!(
+        has("artist:artist 2"),
+        "nothing goes before the new ones are here"
+    );
+    read();
+    assert!(has("artist:artist 1") && !has("artist:artist 2") && has("mine"));
+    // The same gallery at its other address: nothing to read, nothing goes.
+    let ex = "https://exhentai.org/g/1/abc1/";
+    db::add_source(&conn, g, ex, EX_SITE).unwrap();
+    assert!(!pandeh_lookup::unlink(&conn, g, ex, true, clock.now_ms()).unwrap());
+    let from_site = || labels().iter().any(|l| l.starts_with("category:"));
+    assert!(from_site());
+    // The last one taken off: its tags and title go at once, the user's stay.
+    assert!(!pandeh_lookup::unlink(&conn, g, &url(1), true, clock.now_ms()).unwrap());
+    // (The folder name's own come back, as before it was linked.)
+    assert!(!from_site() && has("artist:artist 1") && has("mine"));
+    let (title, meta): (String, String) = conn
+        .query_row(
+            "SELECT site_title, meta_site FROM galleries WHERE id=?1",
+            [g],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((title.as_str(), meta.as_str()), ("", ""));
+}
+
+#[test]
 fn sign_in_values_make_cookies_and_pasted_lines_split_up() {
     let pairs = pandeh_lookup::parse_cookie(" ipb_member_id=123; ipb_pass_hash=0123456789abcdef0123456789abcdef ;igneous=\"ab12\"; nw=1");
     assert_eq!(pairs[0], ("ipb_member_id".to_string(), "123".to_string()));
@@ -2196,6 +2491,8 @@ fn the_browser_companion_links_galleries_here_and_downloads_when_they_arrive() {
         script.contains(&format!("INSTALLED_PORT = '{port}'"))
             && script.contains(&key)
             && script.contains("==UserScript==")
+            && script.contains("// @icon         data:image/png;base64,iVBORw0KGgo")
+            && !script.contains("__PANDEH_")
     );
 
     // A page for a gallery that is here (title and page count agree): linked and tagged, no request to the site.

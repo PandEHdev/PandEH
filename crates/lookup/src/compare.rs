@@ -286,7 +286,7 @@ pub(crate) fn add(
     let o = compare(&local, &pages, total);
     pandeh_core::log::info(
         "lookup",
-        format!("Compared gallery {gallery_id} with {url}: {} identical, {} by name, {} only here, {} only there", o.identical, o.same_name, o.only_here.len(), o.only_there.len()),
+        format!("Compared gallery #{gallery_id} with {url}: {} identical, {} by name, {} only here, {} only there", o.identical, o.same_name, o.only_here.len(), o.only_there.len()),
     );
     conn.execute(
         "UPDATE page_compare SET state='done', site_pages=?3, total=?4, result=?5, updated_at=?6 WHERE gallery_id=?1 AND url=?2",

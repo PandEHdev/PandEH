@@ -208,6 +208,7 @@ fn next_job(shared: &Shared) -> Option<(ThumbRequest, bool)> {
 
 fn worker(shared: Arc<Shared>) {
     while let Some((req, background)) = next_job(&shared) {
+        let _on = crate::log::on_gallery(req.id.0);
         let path = thumb_path(&shared.dir, &req.fingerprint, req.id.1, req.size, req.mtime);
         let outcome = load_or_generate(&path, &req, background);
         shared.state.lock().unwrap().inflight.remove(&req.id);
