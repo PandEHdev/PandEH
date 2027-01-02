@@ -31,6 +31,8 @@ pub const NAMESPACES: &[&str] = &[
     "favcat",
     // Who uploaded it on the site (E-Hentai, Koakuma): the first uploader keeps a gallery current.
     "uploader",
+    // Who translated it, set by hand where the name does not say (groups.rs).
+    "translator",
 ];
 
 /// Expand the site's short and alternate prefixes (`f:` for `female:`, `circle:` for `group:` …).
@@ -99,7 +101,7 @@ pub fn publisher_name(name: &str) -> String {
         .map_or(name, |(_, kept)| kept.to_string())
 }
 
-/// A tag's namespace and name as kept (normalised; a publisher under its one name).
+/// A tag's namespace and name as kept (normalized; a publisher under its one name).
 fn canonical(namespace: &str, name: &str) -> (String, String) {
     let ns = expand_namespace(&normalize(namespace)).to_string();
     let name = if ns == "publisher" {

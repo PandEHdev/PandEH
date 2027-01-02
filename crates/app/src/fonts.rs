@@ -5,7 +5,7 @@
 //! - Full-width forms of ASCII and a few symbols ("／" "：" "？" "＊" "￥" …): a copy of the
 //!   font in use (Ubuntu Light, or Hack for monospace) that draws each as its own ASCII glyph
 //!   with a little room on either side, so "Fate／Grand Order" matches the text around it
-//!   (instead of a Japanese font's character centred in a square) yet can be told from
+//!   (instead of a Japanese font's character centered in a square) yet can be told from
 //!   "Fate/Grand Order" on a close look. (Safe file names use these in place of the
 //!   characters Windows forbids.)
 //! - The rest of those blocks (「」 、。 half-width katakana …): a Japanese system font. The
@@ -144,7 +144,7 @@ impl FontProvider for Fallback {
 }
 
 /// How far down (as a fraction of the font size) to move a fallback font's glyphs so their
-/// baseline meets the base font's. egui puts a glyph at its own font's ascent, after centring
+/// baseline meets the base font's. egui puts a glyph at its own font's ascent, after centering
 /// that font's line height on the base font's: (A_base - A) - (H_base - H) / 2, with A the
 /// ascent and H the line height (ascent + descent + line gap), in ems.
 fn baseline_shift(base: &[u8], other: &[u8], index: u32) -> Option<f32> {

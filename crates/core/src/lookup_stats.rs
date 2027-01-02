@@ -29,7 +29,7 @@ pub const SKIP: &str = "skip";
 /// Linked by hand to a gallery the search did not offer.
 pub const ELSEWHERE: &str = "elsewhere";
 /// A verdict's detail when it was a language model's suggestion accepted (the AI check):
-/// not the user's own judgement, so left out of how often the lookup was right.
+/// not the user's own judgment, so left out of how often the lookup was right.
 pub const AI: &str = "ai";
 /// The latest review verdict on this gallery came from an accepted AI suggestion.
 pub fn mark_ai(conn: &Connection, gallery_id: i64, site: &str) -> Result<()> {
@@ -40,7 +40,7 @@ pub fn mark_ai(conn: &Connection, gallery_id: i64, site: &str) -> Result<()> {
     Ok(())
 }
 
-/// An automatic match whose link was removed afterwards.
+/// An automatic match whose link was removed afterward.
 pub const UNDONE: &str = "undone";
 
 const OUTCOMES: &str = "'auto', 'review', 'none', 'failed'";
@@ -167,7 +167,7 @@ pub struct MakerTrial {
     pub top_right: i64,
     pub other_right: i64,
     pub wrong: i64,
-    /// Its automatic matches whose link was removed afterwards.
+    /// Its automatic matches whose link was removed afterward.
     pub undone: i64,
 }
 

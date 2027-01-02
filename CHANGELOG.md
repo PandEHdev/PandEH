@@ -3,6 +3,43 @@
 Versions are `MAJOR.MINOR.PATCH`: a minor version for new features, a patch version for
 fixes alone.
 
+## 1.4.0
+
+Not released yet.
+
+- **Gallery groups**: several copies of one gallery, such as translations, the work of different translators or an
+  uncensored edition, show as one in the library, with an **N copies** marker. The copy ranked first opens, next
+  and previous gallery pass the group once, and Details lists the other copies with **Read**. Grouped copies are no
+  longer duplicates, and nothing is moved or deleted.
+  - **Which copy opens** is a ranked list in Settings → Library (languages, translators, editions, most pages), and
+    any group can have an order of its own.
+  - **Dupe Checker → Gallery groups** suggests galleries to group. Or select them in the library and press Ctrl+G, or
+    use **Group these** (G) in Duplicate galleries.
+- **Remember your place** (Settings → General → When PandEH starts, off by default): PandEH reopens as it last
+  closed, with its view, the library's search, filters and position, and the gallery you were reading at its
+  page; or only the library's position and filters.
+- **Side panels no longer stretch to fit a long line**: a failed lookup's message wraps, and so do the long
+  values, links and buttons in the details of Lookup, Downloads, Other edition, AI check and the library. Long
+  names of collections and saved searches are cut to the sidebar, whole on hover.
+- **Dupe Checker**: moving with ↑ ↓ after a click left the clicked row lit too, as if both were picked, in
+  Duplicate galleries, Newer versions and Doubled pages. The pick moves along now, and no list lights the row
+  the mouse was left on while the keys are used.
+- **Picked rows are the same blue in every list**, and in the library; gray is only for the mouse.
+- **Newer versions picks copies as Duplicate galleries does**: each copy on a row has a number and **Keep this
+  one**, in the list and in Compare side by side, and the number keys keep that copy. The newest is listed first,
+  so **1** still uses the newer one; the others keep an older copy instead.
+- **Ctrl with a number hides that copy**, where the number alone keeps it: Duplicate galleries, Newer versions,
+  Compare side by side and AI check's duplicate groups. Ctrl+Z brings it back.
+- Newer versions: "the site has earlier versions of the newest" now says **probably an earlier version from the
+  site**, which is what it meant.
+- **Lookup: a result tagged "already uploaded" counts for less** (10%), so the other upload wins when both fit. It
+  isn't left out: with the same title and page count, and nothing better, a reupload is still matched.
+- **PandEH holds less memory when idle**: pages you have read are let go a few minutes after the reader closes, or
+  soon after the window is minimized (up to 670 MB; **Free memory when not reading** in Settings → Data, on by
+  default, which also shows what is in use). Graphics memory is reserved in smaller pieces, thumbnails are counted at
+  what they really take there, and the covers shown in Lookup have a limit.
+- American spelling throughout: color, gray, canceled and so on. The browser script follows (1.71).
+
 ## 1.3.0 — Undo key, search in Settings and faster decisions
 
 - **Ctrl+Z takes back the last change you made**, in every view and in the reader: a copy kept, Not duplicates,
@@ -57,7 +94,7 @@ Fixed:
 - **Downloads image by image stopped too early.** The count of your image limit never went down
   for pictures downloaded since E-Hentai's My Home was read, which was once a day. My Home is now read
   when one starts, every half hour and before stopping, so the figure is your account's own.
-- **Galleries waiting on E-Hentai could wait for ever** while ExHentai read uploader comments in the
+- **Galleries waiting on E-Hentai could wait forever** while ExHentai read uploader comments in the
   background, or the other way round. That also held up the check for newer versions, which waits
   for an empty queue.
 - **A wrong link taken off left the wrong gallery's tags behind**. They go with it now (yours stay),

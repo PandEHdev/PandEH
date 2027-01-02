@@ -250,22 +250,22 @@ fn reading_bar(ui: &mut egui::Ui, s: &stats::Stats) {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 3.0, UNREAD);
     let mut x = rect.min.x;
-    for (n, colour, _) in parts {
+    for (n, color, _) in parts {
         let w = n as f32 / total * rect.width();
         if w > 0.0 {
             painter.rect_filled(
                 egui::Rect::from_min_max(egui::pos2(x, rect.min.y), egui::pos2(x + w, rect.max.y)),
                 0.0,
-                colour,
+                color,
             );
         }
         x += w;
     }
     resp.on_hover_text("Finished: read to the last page. In progress: opened but not finished. Unread: never opened.");
     ui.horizontal_wrapped(|ui| {
-        for (n, colour, name) in parts {
+        for (n, color, name) in parts {
             let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-            ui.painter().rect_filled(dot, 2.0, colour);
+            ui.painter().rect_filled(dot, 2.0, color);
             ui.label(format!(
                 "{} {name} ({:.0}%)",
                 count(n),
@@ -648,7 +648,7 @@ pub fn stats_tab(app: &mut App, ui: &mut egui::Ui) {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.weak(format!("{n}×"));
                     });
-                    // Underlined while pointed at, like a link, without a link's colour.
+                    // Underlined while pointed at, like a link, without a link's color.
                     let id = egui::Id::unique(("stats-most-read", *gid));
                     let hot = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
                     let text = if hot {
@@ -685,7 +685,7 @@ pub fn stats_tab(app: &mut App, ui: &mut egui::Ui) {
             cols[1].horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                 for (name, n) in tags {
-                    // The name, then its count in grey.
+                    // The name, then its count in gray.
                     let mut job = egui::text::LayoutJob::default();
                     let font = crate::widgets::font(12.0);
                     job.append(

@@ -43,7 +43,7 @@ fn a_search_is_title_words_artist_and_a_page_range() {
 }
 
 #[test]
-fn links_to_the_site_are_recognised() {
+fn links_to_the_site_are_recognized() {
     for url in [
         "https://hentainexus.com/view/9001",
         "https://hentainexus.com/read/9001/001",

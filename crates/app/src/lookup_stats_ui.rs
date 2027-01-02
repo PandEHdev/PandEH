@@ -313,7 +313,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                     ui.strong(format!("{}  ({})", s.undone, pct(s.undone_rate())));
                     ui.end_row();
                 });
-                cols[2].weak("A match the lookup made on its own whose link you removed afterwards counts here.");
+                cols[2].weak("A match the lookup made on its own whose link you removed afterward counts here.");
             });
 
             let m = &s.maker;

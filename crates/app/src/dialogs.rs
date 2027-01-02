@@ -112,7 +112,7 @@ mod imp {
                     let _ = dialog.SetDefaultExtension(&HSTRING::from(*ext));
                 }
             }
-            // Cancelling comes back as an error, and simply means no choice.
+            // Canceling comes back as an error, and simply means no choice.
             dialog.Show(None).ok()?;
             let item = dialog.GetResult().ok()?;
             let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;

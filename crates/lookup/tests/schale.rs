@@ -37,7 +37,7 @@ fn page_json() -> serde_json::Value {
 #[test]
 fn koakuma_links_from_every_address_are_kept_in_one_form() {
     let (p, c) =
-        pandeh_lookup::recognise("https://schale.network/g/90020/decaf0000004/read/1").unwrap();
+        pandeh_lookup::recognize("https://schale.network/g/90020/decaf0000004/read/1").unwrap();
     assert_eq!((p.site(), p.name()), ("schale", "Koakuma"));
     assert!(p.needs_sign_in(), "searched through its API, with a key");
     assert_eq!(
@@ -49,21 +49,21 @@ fn koakuma_links_from_every_address_are_kept_in_one_form() {
         "https://koakuma.si/g/90020/decaf0000004/",
     ] {
         assert_eq!(
-            pandeh_lookup::recognise(u).unwrap().1.url,
+            pandeh_lookup::recognize(u).unwrap().1.url,
             "https://koakuma.moe/g/90020/decaf0000004",
             "{u}"
         );
     }
     // Without its key (the API's own gallery links).
     assert_eq!(
-        pandeh_lookup::recognise("https://koakuma.moe/g/90020")
+        pandeh_lookup::recognize("https://koakuma.moe/g/90020")
             .unwrap()
             .1
             .url,
         "https://koakuma.moe/g/90020"
     );
-    assert!(pandeh_lookup::recognise("https://niyaniya.moe/browse?s=pages:97").is_none());
-    assert!(pandeh_lookup::recognise("https://example.com/g/90020/decaf0000004").is_none());
+    assert!(pandeh_lookup::recognize("https://niyaniya.moe/browse?s=pages:97").is_none());
+    assert!(pandeh_lookup::recognize("https://example.com/g/90020/decaf0000004").is_none());
     // In the lookup's site list; its metadata comes after E-Hentai's and chaika's.
     assert!(pandeh_lookup::providers()
         .iter()
@@ -207,7 +207,7 @@ fn sending_a_gallery_the_lookup_did_not_find_settles_it_as_matched() {
 #[test]
 fn a_link_to_a_site_no_longer_known_stays_and_gives_way_to_a_known_one() {
     let old = "https://hdoujin.org/g/91234/0abc12def345";
-    assert!(pandeh_lookup::recognise(old).is_none());
+    assert!(pandeh_lookup::recognize(old).is_none());
     let conn = db::open_in_memory().unwrap();
     let id = gallery(
         &conn,
@@ -1594,7 +1594,7 @@ fn the_update_check_passes_over_sites_without_versions_and_waits_a_week_for_koak
             &conn,
             id,
             url,
-            pandeh_lookup::recognise(url).unwrap().0.site(),
+            pandeh_lookup::recognize(url).unwrap().0.site(),
         )
         .unwrap();
     }

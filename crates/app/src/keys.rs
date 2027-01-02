@@ -77,6 +77,8 @@ pub enum Action {
     MarkDelete,
     /// Leave it out of the library and the Dupe Checker, or show it again.
     HideGallery,
+    /// Show the selected galleries as one (a gallery group).
+    GroupGalleries,
     /// Take back the last change made by hand (Tools → Undo has them all).
     Undo,
     Tools,
@@ -164,6 +166,7 @@ impl Action {
         Action::Shortcuts,
         Action::MarkDelete,
         Action::HideGallery,
+        Action::GroupGalleries,
         Action::Undo,
         Action::Tools,
         Action::Panic,
@@ -183,7 +186,7 @@ impl Action {
         match self {
             OpenSelected | FocusSearch | ToggleDetails | ToggleSidebar | OpenLookup
             | OpenDownloads | OpenDupeChecker | OpenSettings | Rescan | TagManager | SelectAll
-            | ToggleSelect | EditTitle | CycleView => Scope::Library,
+            | ToggleSelect | EditTitle | CycleView | GroupGalleries => Scope::Library,
             Back | RandomGallery | ToggleShuffle | ToggleFavorite | TogglePlaylist | Rate(_)
             | QuickTag | Help | Shortcuts | MarkDelete | HideGallery | Undo | Tools | Panic
             | ToggleBlur | FullNames | ToggleUnread | OpenFolder => Scope::Both,
@@ -247,6 +250,7 @@ impl Action {
             Shortcuts => "Keyboard shortcuts".into(),
             MarkDelete => "Mark for deletion".into(),
             HideGallery => "Hide / unhide the gallery".into(),
+            GroupGalleries => "Group the selected galleries".into(),
             Undo => "Undo the last change".into(),
             Tools => "Tools window".into(),
             Panic => "Hide the window (panic key)".into(),
@@ -415,41 +419,58 @@ pub enum Choice {
     Nth(usize),
     /// Q: none of them.
     None,
+    /// G: all of them, as one gallery group.
+    Together,
 }
 
 /// The choice key pressed now. A key held down counts once: the next in the list, which
 /// takes the place of one decided, isn't decided by the same press.
 pub fn choice(i: &egui::InputState) -> Option<Choice> {
-    i.events.iter().find_map(|e| {
-        let egui::Event::Key {
+    pressed_once(i, egui::Modifiers::is_none, |key| match digit(key) {
+        Some(n) => Some(Choice::Nth(n)),
+        None if key == Key::G => Some(Choice::Together),
+        None => (key == Key::Q).then_some(Choice::None),
+    })
+}
+
+/// Ctrl+1–9 pressed now, where the numbers choose between copies: hide that one (or show it
+/// again), counted from 1.
+pub fn hide_choice(i: &egui::InputState) -> Option<usize> {
+    let ctrl = |m: &egui::Modifiers| m.command && !m.shift && !m.alt;
+    pressed_once(i, ctrl, digit)
+}
+
+fn pressed_once<T>(
+    i: &egui::InputState,
+    with: impl Fn(&egui::Modifiers) -> bool,
+    what: impl Fn(Key) -> Option<T>,
+) -> Option<T> {
+    i.events.iter().find_map(|e| match e {
+        egui::Event::Key {
             key,
             pressed: true,
             repeat: false,
             modifiers,
             ..
-        } = e
-        else {
-            return None;
-        };
-        if modifiers.any() {
-            return None;
-        }
-        const DIGITS: [Key; 9] = [
-            Key::Num1,
-            Key::Num2,
-            Key::Num3,
-            Key::Num4,
-            Key::Num5,
-            Key::Num6,
-            Key::Num7,
-            Key::Num8,
-            Key::Num9,
-        ];
-        match DIGITS.iter().position(|d| d == key) {
-            Some(at) => Some(Choice::Nth(at + 1)),
-            None => (*key == Key::Q).then_some(Choice::None),
-        }
+        } if with(modifiers) => what(*key),
+        _ => None,
     })
+}
+
+/// 1–9, in the number row or on the number pad.
+fn digit(key: Key) -> Option<usize> {
+    const DIGITS: [Key; 9] = [
+        Key::Num1,
+        Key::Num2,
+        Key::Num3,
+        Key::Num4,
+        Key::Num5,
+        Key::Num6,
+        Key::Num7,
+        Key::Num8,
+        Key::Num9,
+    ];
+    DIGITS.iter().position(|d| *d == key).map(|at| at + 1)
 }
 
 /// Quick jump: plain letters in the library jump to galleries, so the library's
@@ -575,6 +596,7 @@ impl Default for Bindings {
                 numpad: false,
                 action: HideGallery,
             },
+            ctrl(Key::G, GroupGalleries),
             ctrl(Key::Z, Undo),
             b(Key::F9, Tools),
             b(Key::V, CycleView),
@@ -887,6 +909,30 @@ impl KeyTip for egui::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_number_chooses_a_copy_and_with_ctrl_hides_it() {
+        let press = |key: Key, modifiers: egui::Modifiers, repeat: bool| {
+            let mut i = egui::InputState::default();
+            i.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat,
+                modifiers,
+            });
+            (choice(&i), hide_choice(&i))
+        };
+        let (none, ctrl) = (egui::Modifiers::NONE, egui::Modifiers::COMMAND);
+        assert_eq!(press(Key::Num2, none, false), (Some(Choice::Nth(2)), None));
+        assert_eq!(press(Key::Num2, ctrl, false), (None, Some(2)));
+        assert_eq!(press(Key::Q, none, false), (Some(Choice::None), None));
+        // Ctrl+Q hides nothing, and a key held down counts once.
+        assert_eq!(press(Key::Q, ctrl, false), (None, None));
+        assert_eq!(press(Key::Num2, ctrl, true), (None, None));
+        let more = ctrl | egui::Modifiers::SHIFT;
+        assert_eq!(press(Key::Num2, more, false), (None, None));
+    }
 
     #[test]
     fn bindings_round_trip_and_rebind_without_clashes() {

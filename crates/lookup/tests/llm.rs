@@ -333,7 +333,7 @@ fn statistics_compare_the_model_with_your_own_decisions_and_the_lookups_top_pick
     pandeh_lookup::accept(&conn, &r(gids[0]), 1, 20).unwrap();
     pandeh_lookup::accept(&conn, &r(gids[1]), 0, 20).unwrap();
     pandeh_lookup::skip(&conn, gids[2], "e-hentai", 20).unwrap();
-    // The model's own suggestion accepted: not your judgement.
+    // The model's own suggestion accepted: not your judgment.
     pandeh_lookup::accept(&conn, &r(gids[3]), 1, 20).unwrap();
     pandeh_core::lookup_stats::mark_ai(&conn, gids[3], "e-hentai").unwrap();
     llm::set_state(&conn, gids[3], "review", "accepted").unwrap();

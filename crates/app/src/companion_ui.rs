@@ -573,12 +573,12 @@ impl App {
     }
 }
 
-/// How the status bar colours the script's state.
+/// How the status bar colors the script's state.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Look {
     /// Listening (green).
     Armed,
-    /// Switched off (grey).
+    /// Switched off (gray).
     Off,
     /// Meant to listen but can't: the port taken, say (red).
     Failed,

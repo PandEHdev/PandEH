@@ -286,7 +286,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui, top: impl FnOnce(&mut App, &mut eg
             if picked.len() > 1 {
                 ui.label(egui::RichText::new(format!("{} picked", picked.len())).strong());
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button(format!("Search again ({})", picked.len())).on_hover_text("Enter. Takes each one's link off and searches for it again on that site. Tools → Undo takes it back").clicked() {
                         act = Some((picked.clone(), Act::SearchAgain));
                     }
@@ -312,19 +312,19 @@ pub fn view(app: &mut App, ui: &mut egui::Ui, top: impl FnOnce(&mut App, &mut eg
                 ui.add(egui::Label::new(&o.folder_name).wrap());
                 ui.end_row();
                 ui.weak("Its edition");
-                ui.label(egui::RichText::new(says(&o.yours)).strong());
+                crate::widgets::fact(ui, egui::RichText::new(says(&o.yours)).strong());
                 ui.end_row();
                 ui.weak("Linked to");
                 ui.add(egui::Label::new(&o.site_title).wrap());
                 ui.end_row();
                 ui.weak("That edition");
-                ui.label(egui::RichText::new(says(&o.theirs)).strong().color(crate::lookup_ui::WARN));
+                crate::widgets::fact(ui, egui::RichText::new(says(&o.theirs)).strong().color(crate::lookup_ui::WARN));
                 ui.end_row();
                 ui.weak("Pages");
                 ui.label(if o.site_pages > 0 && o.site_pages != o.pages { format!("{} here, {} there", o.pages, o.site_pages) } else { o.pages.to_string() });
                 ui.end_row();
                 ui.weak("Linked");
-                ui.label(if o.auto { "by the lookup, on its own" } else { "by hand, in review or from the browser" });
+                crate::widgets::fact(ui, if o.auto { "by the lookup, on its own" } else { "by hand, in review or from the browser" });
                 ui.end_row();
             });
             ui.add_space(6.0);
@@ -413,8 +413,8 @@ pub fn view(app: &mut App, ui: &mut egui::Ui, top: impl FnOnce(&mut App, &mut eg
                 .map(|((t, c), (x, w))| (t, *x, *w, c))
                 .collect();
                 let ed = &mut app.lookup.editions;
-                let sel = Some(gid) == ed.selected || ed.picked.contains(&gid);
-                crate::lookup_ui::paint_row(ui, rect, sel, resp.hovered(), &cells);
+                let sel = crate::widgets::row_lit(ed.picked.len(), ed.picked.contains(&gid), Some(gid) == ed.selected);
+                crate::lookup_ui::paint_row(ui, rect, sel, crate::widgets::row_hovered(ui, &resp), &cells);
                 if sel && moved && Some(gid) == ed.selected {
                     resp.scroll_to_me(None);
                 }

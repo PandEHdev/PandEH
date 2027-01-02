@@ -38,6 +38,7 @@ pub mod reason {
     pub const BY_YOU: &str = "Marked by you";
     pub const DUPLICATE: &str = "Duplicate: another copy kept (Dupe Checker)";
     pub const NEWER_VERSION: &str = "Replaced by a newer version";
+    pub const OLDER_KEPT: &str = "An older version kept instead (Dupe Checker)";
     pub const NEWER_DOWNLOAD: &str = "Replaced by a newer version downloaded";
     pub const SET_ASIDE: &str = "Older version set aside by one from the inbox";
 }

@@ -267,7 +267,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         .max_height(screen.y - 40.0)
         .show(ctx, |ui| {
             ui.label(format!(
-                "This is PandEH {}. Your library, settings and sign-ins stay as they are. An older version may not open them afterwards: export first (Tools → Backup & export) if you might go back.",
+                "This is PandEH {}. Your library, settings and sign-ins stay as they are. An older version may not open them afterward: export first (Tools → Backup & export) if you might go back.",
                 env!("CARGO_PKG_VERSION")
             ));
             ui.add_space(6.0);

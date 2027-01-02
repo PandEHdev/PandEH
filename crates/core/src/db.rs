@@ -643,6 +643,8 @@ fn once(conn: &Connection) -> Result<()> {
     )?;
     // Why a gallery is in the delete queue (trash::Reason; empty for ones queued before).
     add_column(conn, "delete_queue", "reason", "TEXT NOT NULL DEFAULT ''")?;
+    // Copies of one gallery shown as one (crate::groups).
+    conn.execute_batch(crate::groups::TABLES)?;
     // event: tags for galleries indexed before there were any (v2: from the site's title too).
     if get_setting(conn, "event_tags_v2").is_none() {
         crate::meta::add_event_tags(conn)?;
@@ -1165,7 +1167,7 @@ pub fn machine_name() -> String {
 }
 
 /// Point a root at a new location on this machine (the library moved, or the
-/// data folder travelled to another computer). Other machines keep theirs.
+/// data folder traveled to another computer). Other machines keep theirs.
 pub fn set_root_path(conn: &Connection, id: i64, path: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO root_locations(root_id, machine, path) VALUES (?1, ?2, ?3)

@@ -557,7 +557,7 @@ fn galleries_without_a_category_are_found_as_uncategorized() {
     assert_eq!(s.len(), 11, "{s:?}");
     assert_eq!(s.last().map(|s| s.name.as_str()), Some("uncategorized"));
 
-    // "Add categories" puts every category in a tagset in its usual colour, once.
+    // "Add categories" puts every category in a tagset in its usual color, once.
     use pandeh_core::styles;
     let set = styles::create_tagset(&l.conn, "Mine").unwrap();
     styles::set_style(&l.conn, set, "category:manga", "#123456", 5, false).unwrap();
@@ -575,7 +575,7 @@ fn galleries_without_a_category_are_found_as_uncategorized() {
             .map(|s| s.color.clone())
             .unwrap()
     };
-    assert_eq!(color("manga"), "#123456", "a category's own colour is kept");
+    assert_eq!(color("manga"), "#123456", "a category's own color is kept");
     assert_eq!(
         color("doujinshi"),
         styles::format_color(styles::category_color("doujinshi"))
@@ -973,7 +973,7 @@ fn sizes_yours_and_the_sites() {
 }
 
 #[test]
-fn categories_come_first_in_their_colours_whichever_tagsets_are_on() {
+fn categories_come_first_in_their_colors_whichever_tagsets_are_on() {
     use pandeh_core::styles;
     let l = lib();
     tags::add(
@@ -1020,7 +1020,7 @@ fn categories_come_first_in_their_colours_whichever_tagsets_are_on() {
         eff[&doujinshi].weight > eff[&english].weight,
         "the category goes before even a weight of 99"
     );
-    // A colour the tagset gives a category wins.
+    // A color the tagset gives a category wins.
     styles::set_style(&l.conn, set, "category:doujinshi", "#123456", 50, false).unwrap();
     let cat = styles::effective(&l.conn).unwrap()[&doujinshi];
     assert_eq!(

@@ -681,7 +681,7 @@ pub fn add_images(
     let listed = serde_json::from_str::<serde_json::Value>(data)
         .ok()
         .is_some_and(|v| v["listed"].as_array().is_some_and(|a| !a.is_empty()));
-    let Some((_, c)) = crate::recognise(gallery_url).filter(|(p, _)| {
+    let Some((_, c)) = crate::recognize(gallery_url).filter(|(p, _)| {
         p.site() == crate::ehentai::SITE
             || p.site() == crate::ehentai::EX_SITE
             || (p.site() == crate::schale::SITE && listed)
@@ -1955,7 +1955,7 @@ fn fetch_images(
     stop: &AtomicBool,
 ) -> std::result::Result<PathBuf, Stop> {
     let io = |e: std::io::Error| Stop::Retry(e.to_string());
-    let Some((prov, c)) = crate::recognise(url) else {
+    let Some((prov, c)) = crate::recognize(url) else {
         return Err(Stop::Fail("not a gallery link".into()));
     };
     if prov.site() == crate::schale::SITE {
@@ -2166,7 +2166,7 @@ fn fetch_images(
         Ok((data, ext, original.is_some()))
     };
     // Saved as "<page>-<original name>" (the extension the picture came in): in order, and
-    // recognisable on a retry.
+    // recognizable on a retry.
     // Listed once, not for each page: a big folder on a network share takes a while each time.
     let (mut have, mut bytes) = pages_in(&work).map_err(io)?;
     let count = pages.len();
@@ -2530,7 +2530,7 @@ pub(crate) fn page_list(
 ) -> std::result::Result<(Vec<crate::SitePage>, i64), Stop> {
     let mut pages: Vec<crate::SitePage> = Vec::new();
     let mut total = 0;
-    let gid = crate::recognise(gallery).map(|(_, c)| c.id.to_string());
+    let gid = crate::recognize(gallery).map(|(_, c)| c.id.to_string());
     for p in 0.. {
         let list_url = if p == 0 {
             gallery.to_string()

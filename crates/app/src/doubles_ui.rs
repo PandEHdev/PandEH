@@ -536,14 +536,14 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
         app.doubles.picked.retain(|k| keys.contains(k));
         let mut menu: Option<(RowMenu, Vec<i64>)> = None;
         let at = rows.iter().position(|r| app.doubles.selected == Some(r.gallery_id)).unwrap_or(0);
+        if let Some(now) = keys.get(at) {
+            crate::widgets::pick_follows(&mut app.doubles.picked, &mut app.doubles.picked_anchor, now, moved);
+        }
         let area = crate::dupes_ui::scroll_to_row(app, ui, egui::ScrollArea::vertical().id_salt("doubles-list").auto_shrink([false, false]), ROW_H, at);
         area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
             for (at, r) in rows.iter().enumerate().skip(range.start).take(range.len()) {
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, ROW_H), egui::Sense::click());
                 crate::widgets::pick_rows(ui, &resp, &mut app.doubles.picked, &mut app.doubles.picked_anchor, &keys, at);
-                if app.doubles.picked.contains(&r.gallery_id) && !(app.doubles.picked.len() == 1 && app.doubles.selected == Some(r.gallery_id)) {
-                    ui.painter().rect_filled(rect, 3.0, ui.visuals().selection.bg_fill.gamma_multiply(0.3));
-                }
                 if resp.secondary_clicked() {
                     app.doubles.selected = Some(r.gallery_id);
                 }
@@ -580,6 +580,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                         ui.close();
                     }
                 });
+                let lit = crate::widgets::row_lit(app.doubles.picked.len(), app.doubles.picked.contains(&r.gallery_id), app.doubles.selected == Some(r.gallery_id));
                 let cells = [
                     (r.title.clone(), cols[0].1, cols[0].2, text),
                     (r.pages.to_string(), cols[1].1, cols[1].2, text),
@@ -588,12 +589,13 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                     ((if r.kind == KIND_FOLDER { "Folder" } else { "Archive" }).to_string(), cols[4].1, cols[4].2, weak),
                     (site_text(r), cols[5].1, cols[5].2, weak),
                 ];
-                crate::lookup_ui::paint_row(ui, rect, app.doubles.selected == Some(r.gallery_id), resp.hovered(), &cells);
+                crate::lookup_ui::paint_row(ui, rect, lit, crate::widgets::row_hovered(ui, &resp), &cells);
                 if moved && app.doubles.selected == Some(r.gallery_id) {
                     resp.scroll_to_me(None);
                 }
                 if resp.clicked() {
-                    app.doubles.selected = Some(r.gallery_id);
+                    let one = crate::widgets::sole_pick(&app.doubles.picked, &keys);
+                    app.doubles.selected = Some(keys[one.unwrap_or(at)]);
                 }
                 if resp.double_clicked() {
                     app.read_gallery(r.gallery_id);

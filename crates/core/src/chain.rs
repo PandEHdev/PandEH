@@ -448,11 +448,7 @@ pub fn superseded(conn: &Connection) -> Result<Vec<(i64, i64)>> {
                         [id],
                         |r| r.get(0),
                     )?;
-                    let ignored: bool = conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM dupe_ignored WHERE a=?1 AND b=?2)",
-                        [id.min(keep), id.max(keep)],
-                        |r| r.get(0),
-                    )?;
+                    let ignored = crate::dupes::is_not_paired(conn, id, keep)?;
                     if !queued && !ignored {
                         out.push((id, keep));
                     }
@@ -502,11 +498,7 @@ pub fn superseded(conn: &Connection) -> Result<Vec<(i64, i64)>> {
             [older],
             |r| r.get(0),
         )?;
-        let ignored: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM dupe_ignored WHERE a=?1 AND b=?2)",
-            [older.min(keep), older.max(keep)],
-            |r| r.get(0),
-        )?;
+        let ignored = crate::dupes::is_not_paired(conn, older, keep)?;
         if !queued && !ignored {
             out.push((older, keep));
         }

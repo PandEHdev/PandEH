@@ -327,6 +327,8 @@ pub struct ListSpec {
     pub show_hidden: bool,
     /// Include galleries the user hid (`internal:hidden`). A search for them does either way.
     pub show_hidden_galleries: bool,
+    /// List every copy of a gallery group, not only the one that opens.
+    pub show_grouped: bool,
 }
 
 impl Default for ListSpec {
@@ -344,6 +346,7 @@ impl Default for ListSpec {
             root: None,
             show_hidden: false,
             show_hidden_galleries: false,
+            show_grouped: false,
         }
     }
 }
@@ -406,6 +409,18 @@ impl ListSpec {
     }
 }
 
+/// The copies of gallery groups to leave out of these, as the spec says.
+fn grouped_aside(
+    conn: &Connection,
+    spec: &ListSpec,
+    listed: impl Iterator<Item = i64>,
+) -> Result<std::collections::HashSet<i64>> {
+    if spec.show_grouped {
+        return Ok(Default::default());
+    }
+    crate::groups::aside(conn, listed)
+}
+
 /// The ordered ids of every gallery matching the spec. Run it off the UI thread.
 pub fn list_ids(conn: &Connection, spec: &ListSpec) -> Result<Vec<i64>> {
     let dir = if spec.desc { "DESC" } else { "ASC" };
@@ -424,6 +439,8 @@ pub fn list_ids(conn: &Connection, spec: &ListSpec) -> Result<Vec<i64>> {
     let mut ids: Vec<i64> = st
         .query_map(rusqlite::params_from_iter(values), |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    let aside = grouped_aside(conn, spec, ids.iter().copied())?;
+    ids.retain(|id| !aside.contains(id));
     if spec.sort == SortKey::Random {
         ids.sort_unstable();
         fastrand::Rng::with_seed(spec.seed).shuffle(&mut ids);
@@ -511,6 +528,8 @@ pub fn list_rows(
         }
     }
     let mut rows: Vec<ListRow> = shown.into_iter().map(|s| s.1).collect();
+    let aside = grouped_aside(conn, spec, rows.iter().map(|r| r.id))?;
+    rows.retain(|r| !aside.contains(&r.id));
     if spec.sort == SortKey::Random {
         rows.sort_unstable_by_key(|r| r.id);
         fastrand::Rng::with_seed(spec.seed).shuffle(&mut rows);
@@ -558,9 +577,11 @@ pub fn random_pick(
     let rows = st.query_map(rusqlite::params_from_iter(values), |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
     })?;
+    let rows: Vec<(i64, f64)> = rows.collect::<rusqlite::Result<_>>()?;
+    let aside = grouped_aside(conn, spec, rows.iter().map(|r| r.0))?;
     let candidates: Vec<(i64, f64)> = rows
-        .flatten()
-        .filter(|(id, _)| !exclude.contains(id))
+        .into_iter()
+        .filter(|(id, _)| !exclude.contains(id) && !aside.contains(id))
         // Unrated counts as 1; each star adds weight, so a 5-star is drawn about five times as often.
         .map(|(id, rating)| {
             (

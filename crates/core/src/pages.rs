@@ -346,6 +346,19 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Lru<K, V> {
         });
     }
 
+    /// Take out every entry `take` says to.
+    fn take_where(&mut self, take: impl Fn(&K) -> bool) -> Vec<V> {
+        let keys: Vec<K> = self.map.keys().filter(|k| take(k)).cloned().collect();
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some((v, bytes, _)) = self.map.remove(&k) {
+                self.bytes -= bytes;
+                out.push(v);
+            }
+        }
+        out
+    }
+
     /// Insert, evicting the least recently used entries not in `keep`.
     fn insert(&mut self, k: K, v: V, bytes: usize, keep: impl Fn(&K) -> bool) {
         self.clock += 1;
@@ -493,6 +506,32 @@ impl PageLoader {
         st.raw.remove_where(|k| ids.contains(&k.0));
         st.decoded.remove_where(|k| ids.contains(&k.0 .0));
         st.failed.retain(|k, _| !ids.contains(&k.0));
+    }
+
+    /// Let go of every page held that the plan does not name: with the reader closed the plan
+    /// is empty, so all of them. They are read again when next wanted.
+    pub fn release(&self) {
+        let mut st = self.shared.state.lock().unwrap();
+        let wanted: HashSet<DecodeKey> = st.decode_plan.iter().map(|(w, v)| (w.key, *v)).collect();
+        let pages: HashSet<PageKey> = st
+            .decode_plan
+            .iter()
+            .map(|(w, _)| w.key)
+            .chain(st.raw_plan.iter().map(|w| w.key))
+            .collect();
+        let raw = st.raw.take_where(|k| !pages.contains(k));
+        let decoded = st.decoded.take_where(|k| !wanted.contains(k));
+        drop(st);
+        // Giving back hundreds of megabytes takes a moment: not in the window's time.
+        if !raw.is_empty() || !decoded.is_empty() {
+            std::thread::spawn(move || drop((raw, decoded)));
+        }
+    }
+
+    /// Bytes of pages held, as read and decoded.
+    pub fn held(&self) -> usize {
+        let st = self.shared.state.lock().unwrap();
+        st.raw.bytes + st.decoded.bytes
     }
 
     /// Forget failures so pages are retried (e.g. the share came back).
@@ -714,6 +753,37 @@ mod tests {
         lru.remove_where(|k| k.0 == 1);
         assert!(!lru.contains(&(1, 0)) && !lru.contains(&(1, 1)) && lru.contains(&(2, 0)));
         assert_eq!(lru.bytes, 10);
+    }
+
+    #[test]
+    fn releasing_keeps_only_the_pages_planned() {
+        let want = |gid: i64, page: i64| Want {
+            key: (gid, page),
+            source: Arc::new(PageSource {
+                gallery: "nowhere".into(),
+                archive: false,
+                name: "1.png".into(),
+                cache_key: None,
+            }),
+        };
+        let loader = PageLoader::new(2, 1000, 1000, || {});
+        {
+            let mut st = loader.shared.state.lock().unwrap();
+            for page in 0..3 {
+                st.raw
+                    .insert((1, page), Arc::new(vec![0; 10]), 10, |_| false);
+            }
+        }
+        assert_eq!(loader.held(), 30);
+        // The reader open and reading ahead: what it asks for stays.
+        loader.set_plan(Vec::new(), vec![want(1, 1)]);
+        loader.release();
+        assert_eq!(loader.held(), 10);
+        assert!(loader.has_raw(&(1, 1)) && !loader.has_raw(&(1, 0)));
+        // Closed: nothing does.
+        loader.set_plan(Vec::new(), Vec::new());
+        loader.release();
+        assert_eq!(loader.held(), 0);
     }
 
     #[test]

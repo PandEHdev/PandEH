@@ -317,7 +317,7 @@ pub fn col_header(
                         .map(|(p, w)| if p.1 > 0.0 { p.1 } else { w })
                         .collect();
                 }
-                // A fixed column grows or shrinks; beside the flexible one, its neighbour does.
+                // A fixed column grows or shrinks; beside the flexible one, its neighbor does.
                 if !c.flex {
                     st.widths[i] = (st.widths[i] + dx).max(COL_MIN);
                     if next.is_none() {
@@ -464,6 +464,59 @@ impl Widget for Spinner {
     }
 }
 
+/// The value beside its name in a panel's two-column table of facts: wraps in the width
+/// left. A label put straight into a grid never does, and a long one widens the whole panel.
+pub fn fact(ui: &mut Ui, text: impl Into<egui::WidgetText>) -> Response {
+    ui.add(egui::Label::new(text).wrap())
+}
+
+/// `fact` for a link: a click opens it in the browser.
+pub fn fact_link(ui: &mut Ui, url: &str) {
+    let text = egui::RichText::new(url).small();
+    let text = text.color(ui.visuals().hyperlink_color);
+    let label = egui::Label::new(text).wrap().sense(Sense::click());
+    let resp = ui.add(label).on_hover_text("Opens in the browser");
+    if resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+    }
+}
+
+/// A row of a side panel's list: a name to pick, cut to the panel's width (a longer one
+/// would widen the panel) and whole on hover, with a ✖ at the right when `cross` says what
+/// it does. Whether the name and the ✖ were clicked.
+pub fn named_row(
+    ui: &mut Ui,
+    active: bool,
+    name: &str,
+    tip: &str,
+    cross: Option<&str>,
+) -> (bool, bool) {
+    let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+    let from_right = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, from_right, |ui| {
+        let remove = cross.is_some_and(|tip| ui.small_button("✖").on_hover_text(tip).clicked());
+        let pick = ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            let room = ui.available_width();
+            let resp = ui.add(egui::Button::selectable(active, name).truncate());
+            let whole = [name, tip].join("\n");
+            let tip = if resp.rect.width() + 1.0 < room {
+                tip
+            } else {
+                whole.trim_end()
+            };
+            if tip.is_empty() {
+                return resp.clicked();
+            }
+            resp.on_hover_text(tip).clicked()
+        });
+        (pick.inner, remove)
+    })
+    .inner
+}
+
 /// How many a button acts on, after its label: nothing for one (or none), " (3)" for more.
 pub fn count(n: usize) -> String {
     if n > 1 {
@@ -605,9 +658,130 @@ pub fn pick_rows<K: Clone + Eq + std::hash::Hash>(
     }
 }
 
+/// For a list with `pick_rows` and a row its keys act on, `at`: with `moved` (by ↑ ↓) the
+/// pick goes along to it, and one left on another row is dropped. Two rows lit would look
+/// like two picked, and the next Ctrl+click would add to the one left behind.
+pub fn pick_follows<K: Clone + Eq + std::hash::Hash>(
+    picked: &mut std::collections::HashSet<K>,
+    anchor: &mut Option<K>,
+    at: &K,
+    moved: bool,
+) {
+    if moved || (picked.len() == 1 && !picked.contains(at)) {
+        picked.clear();
+    }
+    if moved {
+        picked.insert(at.clone());
+        *anchor = Some(at.clone());
+    }
+}
+
+/// Whether such a list's row is lit: the ones picked when there are several, else only the
+/// one its keys act on (`current`).
+/// `count` is how many are picked, `picked` whether this row is one of them.
+pub fn row_lit(count: usize, picked: bool, current: bool) -> bool {
+    if count > 1 {
+        picked
+    } else {
+        current
+    }
+}
+
+/// What a picked row or tile is filled with: the same in every list and view.
+pub fn picked_fill(visuals: &egui::Visuals) -> egui::Color32 {
+    visuals.selection.bg_fill.gamma_multiply(0.6)
+}
+
+/// The dim gray of a row's lesser text, lighter on `picked_fill`, where it is hard to read.
+pub fn weak_on(visuals: &egui::Visuals, lit: bool) -> egui::Color32 {
+    let weak = visuals.weak_text_color();
+    if lit {
+        weak.lerp_to_gamma(visuals.text_color(), 0.6)
+    } else {
+        weak
+    }
+}
+
+/// A row's fill, before its text: picked, or gray with the mouse over it (`row_hovered`).
+pub fn fill_row(ui: &Ui, rect: egui::Rect, lit: bool, hovered: bool) {
+    let fill = if lit {
+        picked_fill(ui.visuals())
+    } else if hovered {
+        ui.visuals().widgets.hovered.weak_bg_fill
+    } else {
+        return;
+    };
+    ui.painter().rect_filled(rect, 3.0, fill);
+}
+
+fn by_keys() -> egui::Id {
+    egui::Id::unique("rows-by-keys")
+}
+
+/// Each frame, before any list: whether rows are being gone through with the keys, the mouse
+/// lying still (`row_hovered`).
+pub fn note_row_keys(ctx: &egui::Context) {
+    let (keys, mouse) = ctx.input(|i| {
+        use egui::Key::{ArrowDown, ArrowUp, End, Home, PageDown, PageUp};
+        let keys = [ArrowUp, ArrowDown, PageUp, PageDown, Home, End];
+        let p = &i.pointer;
+        let wheel = i.smooth_scroll_delta() != egui::Vec2::ZERO;
+        let mouse = p.delta() != egui::Vec2::ZERO || p.any_pressed() || wheel;
+        (keys.into_iter().any(|k| i.key_pressed(k)), mouse)
+    });
+    if keys || mouse {
+        ctx.data_mut(|d| d.insert_temp(by_keys(), keys));
+    }
+}
+
+/// Whether a list's row is to be lit for the mouse being over it. Not while the keys move
+/// through the list: the row the mouse was left on would look like a second one picked.
+pub fn row_hovered(ui: &Ui, resp: &Response) -> bool {
+    resp.hovered() && !ui.data(|d| d.get_temp(by_keys()).unwrap_or(false))
+}
+
+/// The one row left picked after a click, if it is another than the one clicked (dropped
+/// from two with Ctrl): the keys act on it from then on.
+pub fn sole_pick<K: Eq + std::hash::Hash>(
+    picked: &std::collections::HashSet<K>,
+    keys: &[K],
+) -> Option<usize> {
+    let one = picked.iter().next().filter(|_| picked.len() == 1)?;
+    keys.iter().position(|k| k == one)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_keys_move_the_pick_so_one_row_is_lit() {
+        let keys = [10, 20, 30];
+        let lit = |picked: &std::collections::HashSet<i64>, at: usize| -> Vec<i64> {
+            let on = |i: &usize| row_lit(picked.len(), picked.contains(&keys[*i]), *i == at);
+            (0..keys.len()).filter(on).map(|i| keys[i]).collect()
+        };
+        // The first row clicked, then ↓.
+        let (mut picked, mut anchor) = (std::collections::HashSet::from([10]), Some(10));
+        assert_eq!(lit(&picked, 0), [10]);
+        pick_follows(&mut picked, &mut anchor, &20, true);
+        assert_eq!(lit(&picked, 1), [20]);
+        assert_eq!((picked.contains(&10), anchor), (false, Some(20)));
+
+        // Gone on some other way (the group was settled, say): the pick isn't left behind.
+        pick_follows(&mut picked, &mut anchor, &30, false);
+        assert!(picked.is_empty());
+        assert_eq!(lit(&picked, 2), [30]);
+
+        // Several picked: those and no other, wherever the last click was; ↓ picks one again.
+        picked.extend([10, 20]);
+        pick_follows(&mut picked, &mut anchor, &30, false);
+        assert_eq!(lit(&picked, 2), [10, 20]);
+        assert_eq!(sole_pick(&picked, &keys), None);
+        pick_follows(&mut picked, &mut anchor, &30, true);
+        assert_eq!(lit(&picked, 2), [30]);
+        assert_eq!(sole_pick(&picked, &keys), Some(2));
+    }
 
     #[test]
     fn columns_can_be_moved_and_hidden_but_never_the_flexible_one() {

@@ -8,11 +8,11 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// 64-bit difference hash: the image shrunk to 9x8 grey, each bit says
-/// whether a pixel is brighter than its right-hand neighbour.
+/// 64-bit difference hash: the image shrunk to 9x8 gray, each bit says
+/// whether a pixel is brighter than its right-hand neighbor.
 pub fn dhash(img: &Rgba) -> Result<u64> {
     let small = decode::resize(img.clone(), 9, 8)?;
-    let grey: Vec<u32> = small
+    let gray: Vec<u32> = small
         .data
         .as_chunks::<4>()
         .0
@@ -22,7 +22,7 @@ pub fn dhash(img: &Rgba) -> Result<u64> {
     let mut hash = 0u64;
     for y in 0..8 {
         for x in 0..8 {
-            hash = (hash << 1) | (grey[y * 9 + x] > grey[y * 9 + x + 1]) as u64;
+            hash = (hash << 1) | (gray[y * 9 + x] > gray[y * 9 + x + 1]) as u64;
         }
     }
     Ok(hash)
@@ -496,11 +496,7 @@ pub fn find(conn: &Connection, max_distance: u32) -> Result<Vec<Group>> {
     }
 
     // Near: similar cover and a similar page count.
-    let ignored: std::collections::HashSet<(i64, i64)> = {
-        let mut st = conn.prepare("SELECT a, b FROM dupe_ignored")?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        rows.flatten().collect()
-    };
+    let ignored = not_paired(conn)?;
     let hashed: Vec<(i64, i64, u64)> = rows
         .iter()
         .filter_map(|(id, _, pages, h, _)| Some((*id, *pages, (*h)? as u64)))
@@ -620,6 +616,7 @@ pub fn find(conn: &Connection, max_distance: u32) -> Result<Vec<Group>> {
             });
         }
     }
+    drop_grouped(conn, &mut groups)?;
     groups.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.ids.cmp(&b.ids)));
     Ok(groups)
 }
@@ -898,6 +895,37 @@ pub fn find_for(conn: &Connection, max_distance: u32, ids: &[i64]) -> Result<Vec
         .collect())
 }
 
+/// Pairs (the lower number first) the user settled as they are: not duplicates or versions of
+/// one another, or in one gallery group.
+pub(crate) fn not_paired(conn: &Connection) -> Result<std::collections::HashSet<(i64, i64)>> {
+    let mut out = crate::groups::pairs(conn)?;
+    let mut st = conn.prepare("SELECT a, b FROM dupe_ignored")?;
+    for row in st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+        out.insert(row?);
+    }
+    Ok(out)
+}
+
+/// `not_paired` for one pair.
+pub(crate) fn is_not_paired(conn: &Connection, a: i64, b: i64) -> Result<bool> {
+    let ignored = conn
+        .prepare_cached("SELECT 1 FROM dupe_ignored WHERE a=?1 AND b=?2")?
+        .exists([a.min(b), a.max(b)])?;
+    Ok(ignored || crate::groups::together(conn, &[a, b])?)
+}
+
+/// Leave out the duplicates whose copies are all in one gallery group: kept side by side on
+/// purpose.
+fn drop_grouped(conn: &Connection, groups: &mut Vec<Group>) -> Result<()> {
+    let mut settled = Vec::new();
+    for g in groups.iter() {
+        settled.push(crate::groups::together(conn, &g.ids)?);
+    }
+    let mut settled = settled.into_iter();
+    groups.retain(|_| !settled.next().unwrap_or(false));
+    Ok(())
+}
+
 /// Remember that these galleries are not duplicates of each other. The saved groups they
 /// were in go too.
 pub fn ignore(conn: &Connection, ids: &[i64]) -> Result<()> {
@@ -1082,14 +1110,16 @@ pub fn saved(conn: &Connection) -> Result<Vec<Group>> {
         .map(|g| g.1)
         .filter(|g| g.ids.len() > 1)
         .collect();
+    drop_grouped(conn, &mut out)?;
     rank_reposts(conn, &mut out)?;
     Ok(out)
 }
 
 /// SQL (galleries aliased `g`): in a kept duplicate group that still holds two or more
-/// unchanged galleries the user did not hide. Used by the `internal:dupe checker` marker.
+/// unchanged galleries the user did not hide, not all in one gallery group. Used by the `internal:dupe checker` marker.
 pub const IN_SAVED_GROUP: &str = "EXISTS (SELECT 1 FROM dupe_groups d WHERE d.gallery_id=g.id AND d.fingerprint=g.fingerprint
-    AND (SELECT COUNT(*) FROM dupe_groups o JOIN galleries og ON og.id=o.gallery_id
+    AND (SELECT COUNT(DISTINCT COALESCE((SELECT -gi.group_id FROM gallery_group_items gi WHERE gi.gallery_id=og.id), og.id))
+           FROM dupe_groups o JOIN galleries og ON og.id=o.gallery_id
           WHERE o.group_no=d.group_no AND o.fingerprint=og.fingerprint AND og.missing=0
             AND og.id NOT IN (SELECT hgt.gallery_id FROM tags ht JOIN gallery_tags hgt ON hgt.tag_id=ht.id WHERE ht.namespace='internal' AND ht.name='hidden')) >= 2)";
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PandEH companion
 // @namespace    pandeh
-// @version      1.70
+// @version      1.71
 // @icon         __PANDEH_ICON__
 // @description  Sends the gallery you are looking at to PandEH on this computer, so downloads link up and get their tags without PandEH searching the site.
 // @match        https://e-hentai.org/*
@@ -329,20 +329,20 @@
       if (u) thumb = u[1].replace(/["']/g, '');
     }
     // Ratings: the average ("Average: 4.53" beside the stars), and yours when you rated it.
-    // Plain yellow stars ("ir") are the average. Your rating colours them by how high it is:
+    // Plain yellow stars ("ir") are the average. Your rating colors them by how high it is:
     // red ("irr") 0.5-2, green ("irg") 2.5-4, blue ("irb") 4.5-5. Their position says how
     // many: 16 px to the left per star short of five, the lower row for a half star. Taken
-    // only when colour and position agree.
+    // only when color and position agree.
     const avg = (text('#rating_label').match(/Average:\s*([\d.]+)/) || [])[1];
     let userRating = null;
     const stars = document.getElementById('rating_image');
     const bands = { irr: [0.5, 2], irg: [2.5, 4], irb: [4.5, 5] };
-    const colour = stars ? stars.className.split(/\s+/).find(function (c) { return bands[c]; }) : null;
-    if (colour) {
+    const color = stars ? stars.className.split(/\s+/).find(function (c) { return bands[c]; }) : null;
+    if (color) {
       const pos = (stars.style.backgroundPosition || '').match(/(-?\d+)px\s+(-?\d+)px/);
       if (pos) {
         const r = 5 + parseInt(pos[1], 10) / 16 - (parseInt(pos[2], 10) <= -21 ? 0.5 : 0);
-        if (r >= bands[colour][0] && r <= bands[colour][1]) userRating = r;
+        if (r >= bands[color][0] && r <= bands[color][1]) userRating = r;
       }
     }
     return {
@@ -1165,7 +1165,7 @@
       const key = Array.prototype.find.call(document.querySelectorAll('ul.dm-kv .dm-kv-key'), function (k) { return names.indexOf(k.textContent.trim()) >= 0; });
       return key ? key.parentNode.querySelector('.dm-kv-val') : null;
     }
-    // Its text; "None" (shown greyed) when it has none.
+    // Its text; "None" (shown grayed) when it has none.
     function kvText(names) {
       const v = kv(names);
       return v && !v.querySelector('.dm-muted, .dm-dim') ? v.textContent.trim() : '';
@@ -1763,7 +1763,7 @@
       };
       next();
     };
-    add('Export to PandEH', 'Send this tagset (tags, colours, weights, hidden and watched, as saved on the site) to PandEH\x27s Tag highlights',
+    add('Export to PandEH', 'Send this tagset (tags, colors, weights, hidden and watched, as saved on the site) to PandEH\x27s Tag highlights',
       function () { return [menu ? menu.value : '']; });
     if (sets.length > 1) add('Export all ' + sets.length + ' tagsets', 'Reads each tagset\x27s page, a few seconds apart, and sends them together', function () { return sets; });
     bar.appendChild(said);
@@ -1842,7 +1842,7 @@
         const picked = form.querySelector('input[name="favcat"]:checked');
         let category = null;
         if (picked && picked.value !== 'favdel') {
-          // Two elements open it: its coloured icon (no text), then its name.
+          // Two elements open it: its colored icon (no text), then its name.
           const label = Array.prototype.find.call(form.querySelectorAll('div[onclick]'), function (d) { return (d.getAttribute('onclick') || '').indexOf("'" + picked.id + "'") >= 0 && d.textContent.trim(); });
           category = label ? label.textContent.trim() : '';
         }

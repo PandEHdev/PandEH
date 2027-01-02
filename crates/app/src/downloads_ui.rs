@@ -651,7 +651,7 @@ fn duration(secs: f64) -> String {
 const DONE: Color32 = Color32::from_rgb(120, 200, 120);
 const NOTE: Color32 = Color32::from_rgb(230, 190, 90);
 
-/// What a row shows in its state column, and its colour.
+/// What a row shows in its state column, and its color.
 fn state_text(r: &Row, live: Option<download::Live>) -> (String, Option<Color32>) {
     match r.state.as_str() {
         "active" if live.is_some() => {
@@ -864,7 +864,7 @@ const COLS: [crate::widgets::Col; 9] = [
 /// The site a download comes from: its gallery page's (E-Hentai, ExHentai, Koakuma …), or
 /// for one added by its file's link alone, that link's.
 fn source(r: &download::Row) -> &'static str {
-    let site = |u: &str| pandeh_lookup::recognise(u).map(|(p, _)| p.name());
+    let site = |u: &str| pandeh_lookup::recognize(u).map(|(p, _)| p.name());
     site(&r.gallery_url)
         .or_else(|| site(&r.url))
         .unwrap_or_else(|| {
@@ -1016,7 +1016,6 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
         crate::companion_ui::torrents_list(app, ui);
 
         // Column headings: click to sort, drag an edge to resize.
-        let weak = ui.visuals().weak_text_color();
         // "downloads-3": Source came third, so widths saved before start afresh.
         let (places, sort) = app.list_header(ui, "downloads-3", &COLS);
         ui.separator();
@@ -1083,21 +1082,14 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                 let l = live.get(&r.id).copied();
                 let (done, total) = l.map_or((r.done, r.total), |l| (l.done, l.total));
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
-                // With none picked, the one whose details show is marked more faintly.
-                let picked = app.downloads.picked.contains(&r.id);
-                let shown = app.downloads.picked.is_empty() && app.downloads.selected == Some(r.id);
+                // With none picked, the one whose details show.
+                let picked = &app.downloads.picked;
+                let lit = if picked.is_empty() { app.downloads.selected == Some(r.id) } else { picked.contains(&r.id) };
+                crate::widgets::fill_row(ui, rect, lit, crate::widgets::row_hovered(ui, &resp));
+                let weak = crate::widgets::weak_on(ui.visuals(), lit);
                 let text = ui.visuals().text_color();
-                let sel_fill = ui.visuals().selection.bg_fill.gamma_multiply(0.6);
-                let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill;
                 let track = ui.visuals().extreme_bg_color;
                 let p = ui.painter();
-                if picked {
-                    p.rect_filled(rect, 3.0, sel_fill);
-                } else if shown {
-                    p.rect_filled(rect, 3.0, sel_fill.gamma_multiply(0.5));
-                } else if resp.hovered() {
-                    p.rect_filled(rect, 3.0, hover_fill);
-                }
                 let y = rect.center().y;
                 // Each cell starts where its heading does, cut to its column.
                 let at = |i: usize| (rect.min.x + places[i].0, places[i].1);
@@ -1328,7 +1320,7 @@ fn details(
     }
     // A finished one's only button is with those for its file, below.
     if r.state != "done" {
-        ui.horizontal(|ui| act_buttons(ui, &[r], act));
+        ui.horizontal_wrapped(|ui| act_buttons(ui, &[r], act));
     }
     ui.add_space(6.0);
 
@@ -1336,13 +1328,13 @@ fn details(
     egui::Grid::new("download_facts").num_columns(2).spacing([8.0, 3.0]).show(ui, |ui| {
         if !r.gallery_url.is_empty() {
             ui.weak("Gallery");
-            ui.hyperlink_to(egui::RichText::new(&r.gallery_url).small(), &r.gallery_url).on_hover_text("Opens in the browser");
+            crate::widgets::fact_link(ui, &r.gallery_url);
             ui.end_row();
         }
         if let Some(g) = &g {
             if !g.category.is_empty() {
                 ui.weak("Category");
-                ui.label(&g.category);
+                crate::widgets::fact(ui, &g.category);
                 ui.end_row();
             }
             if g.pages > 0 {
@@ -1356,16 +1348,16 @@ fn details(
         ui.end_row();
         // Koakuma's are fetched from the list its download page gives: E-Hentai's image
         // limit has nothing to do with them.
-        let from_list = r.by_images && pandeh_lookup::recognise(&r.gallery_url).is_some_and(|(p, _)| p.site() == pandeh_lookup::schale::SITE);
+        let from_list = r.by_images && pandeh_lookup::recognize(&r.gallery_url).is_some_and(|(p, _)| p.site() == pandeh_lookup::schale::SITE);
         if from_list {
             ui.weak("How");
-            ui.label("Picture by picture, from Koakuma's download list").on_hover_text(
+            crate::widgets::fact(ui, "Picture by picture, from Koakuma's download list").on_hover_text(
                 "The pictures Koakuma's own Download would fetch, one after another, each checked against the size the list gives, then packed. E-Hentai's image limit doesn't apply. Retry carries on where it stopped.",
             );
             ui.end_row();
         } else if r.by_images {
             ui.weak("How");
-            ui.label("Image by image, from the gallery page")
+            crate::widgets::fact(ui, "Image by image, from the gallery page")
                 .on_hover_text("One picture at a time (as the site shows them to your account), about every three seconds. It pauses at 70% of your image limit, as E-Hentai's My Home shows it, and goes on by itself when there is room again. At the site's own limit picture it stops; Retry carries on from there.");
             ui.end_row();
             ui.weak("Image limit");
@@ -1403,9 +1395,9 @@ fn details(
     });
     if r.state == "done" {
         ui.add_space(6.0);
-        ui.horizontal(|ui| act_buttons(ui, &[r], act));
+        ui.horizontal_wrapped(|ui| act_buttons(ui, &[r], act));
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui
             .small_button("Copy download link")
             .on_hover_text(&r.url)
@@ -1772,10 +1764,11 @@ pub(crate) fn settings_body(app: &mut App, ui: &mut egui::Ui, warn_outside: bool
         let d = &mut app.downloads;
         if d.torrent_feed {
             ui.horizontal(|ui| {
-            ui.add(egui::Label::new(egui::RichText::new(&feed_url).monospace().small()).truncate());
+            // Before the address, which takes the width left.
             if ui.small_button("Copy").on_hover_text("The feed's address, with the companion's key in it: give it to your torrent client only").clicked() {
                 ui.ctx().copy_text(feed_url.clone());
             }
+            ui.add(egui::Label::new(egui::RichText::new(&feed_url).monospace().small()).truncate());
         });
         }
         ui.add(

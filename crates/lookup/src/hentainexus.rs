@@ -166,7 +166,7 @@ fn unexpected(body: &str) -> Failure {
         .map(|p| format!(" (saved as {})", p.display()))
         .unwrap_or_default();
     Failure::Unexpected(format!(
-        "a HentaiNexus page PandEH does not recognise: \"{text}\"{saved}"
+        "a HentaiNexus page PandEH does not recognize: \"{text}\"{saved}"
     ))
 }
 

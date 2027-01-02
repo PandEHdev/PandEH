@@ -11,7 +11,7 @@ const WARN: Color32 = Color32::from_rgb(230, 180, 90);
 const BAD: Color32 = Color32::from_rgb(240, 120, 100);
 const GOOD: Color32 = Color32::from_rgb(120, 200, 120);
 
-/// A lookup site's state for the status bar: (name, state, colour).
+/// A lookup site's state for the status bar: (name, state, color).
 type SiteState = (String, String, Color32);
 
 #[derive(Default)]
@@ -95,7 +95,7 @@ pub(crate) fn size(bytes: i64) -> String {
     }
 }
 
-/// Each lookup site's state as the queue sees it: (name, state, colour).
+/// Each lookup site's state as the queue sees it: (name, state, color).
 fn site_states(app: &mut App) -> Vec<SiteState> {
     let mut out = Vec::new();
     if !app.lookup.enabled {
@@ -148,7 +148,7 @@ fn site_states(app: &mut App) -> Vec<SiteState> {
     out
 }
 
-/// What PandEH does by itself, as one state beside the sites': its word, its colour, and what
+/// What PandEH does by itself, as one state beside the sites': its word, its color, and what
 /// it consists of (for the hover). `running`: the operations going on.
 fn background_state(
     app: &mut App,

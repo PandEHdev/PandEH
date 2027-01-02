@@ -63,6 +63,18 @@ impl Choice {
     }
 }
 
+/// Graphics memory is reserved in blocks, and a block stays as long as anything in it does.
+/// By default they are 128 to 256 MB, made for games; smaller ones are given back sooner.
+/// Measured with 4,900 covers after scrolling and reading: 670 MB reserved became 570, and
+/// the scrolling and page times stayed the same.
+pub fn small_blocks(setup: &mut eframe::egui_wgpu::WgpuSetupCreateNew) {
+    let usual = setup.device_descriptor.clone();
+    setup.device_descriptor = Arc::new(move |adapter| wgpu::DeviceDescriptor {
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..usual(adapter)
+    });
+}
+
 /// The setting as stored, read before the window opens.
 pub fn saved_choice(data_dir: &std::path::Path) -> Choice {
     pandeh_core::db::open(&data_dir.join("library.db"))

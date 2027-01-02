@@ -12,6 +12,7 @@
 //! - `collection`: a collection as it was (renamed or deleted); `drop_collection`: one created.
 //! - `unignore`: pairs [a, b] to take off dupe_ignored; `untag`: internal tags [gallery, name]
 //!   to clear; `undouble`: a gallery to take off doubles_ignored.
+//! - `gallery_groups`: gallery groups as they were (groups::put_back).
 //! - `carry`: data carried to a newer copy (versions::Carried), to take off it again.
 //! - `files`: a change on disk the app reverses itself (a move, a rename, packing), before
 //!   the rest is put back.
@@ -637,6 +638,16 @@ pub fn mark_chapter(
     )
 }
 
+/// A change to gallery groups (crate::groups).
+pub(crate) fn record_groups(
+    conn: &Connection,
+    summary: &str,
+    ids: &[i64],
+    undo: Value,
+) -> Result<i64> {
+    record(conn, "group", summary, ids, undo)
+}
+
 /// "Not doubled" on a gallery in Doubled pages.
 pub fn not_doubled(conn: &Connection, gallery_id: i64, summary: &str) -> Result<i64> {
     crate::doubles::ignore(conn, gallery_id)?;
@@ -671,6 +682,7 @@ pub fn record_carry(
             "tags": done.tags_added,
             "collections": done.collections_added,
             "links": done.links_added,
+            "in_group": done.in_group,
             "before": { "rating": b.rating, "favorite": b.favorite, "title": b.title, "title_source": b.title_source,
                         "last_page": b.last_page, "last_read_at": b.last_read_at, "read_count": b.read_count, "carried_over": b.carried_over, "comment": b.comment },
             "queued": queued,
@@ -881,6 +893,7 @@ pub fn undo(conn: &mut Connection, id: i64) -> Result<String> {
     if let Some(gid) = v["undouble"].as_i64() {
         tx.execute("DELETE FROM doubles_ignored WHERE gallery_id=?1", [gid])?;
     }
+    crate::groups::put_back(&tx, &v["gallery_groups"])?;
     let c = &v["carry"];
     if let Some(newer) = c["newer"].as_i64() {
         let here: bool = tx.query_row(
@@ -910,6 +923,9 @@ pub fn undo(conn: &mut Connection, id: i64) -> Result<String> {
             .filter_map(Value::as_str)
         {
             crate::db::remove_source(&tx, newer, url)?;
+        }
+        if let Some(older) = c["older"].as_i64().filter(|_| c["in_group"] == true) {
+            crate::groups::give_back(&tx, older, newer)?;
         }
         let b = &c["before"];
         tx.execute(

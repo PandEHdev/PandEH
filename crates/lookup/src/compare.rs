@@ -8,7 +8,7 @@
 //! The page list is read one page of it at a time through the lookup queue (see
 //! `step`), at the lookup's pace and within its daily allowance.
 
-use crate::{recognise, SitePage};
+use crate::{recognize, SitePage};
 use anyhow::Result;
 use pandeh_core::rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -161,7 +161,7 @@ fn pages_from(v: &Value) -> Vec<SitePage> {
 /// Ask for a comparison of this gallery with the one at `url` (read when the lookup runs).
 /// Returns false when no site PandEH knows has a page list at that link.
 pub fn queue(conn: &Connection, gallery_id: i64, url: &str, now_ms: i64) -> Result<bool> {
-    let Some((p, c)) = recognise(url) else {
+    let Some((p, c)) = recognize(url) else {
         return Ok(false);
     };
     conn.execute(
@@ -174,7 +174,7 @@ pub fn queue(conn: &Connection, gallery_id: i64, url: &str, now_ms: i64) -> Resu
 
 /// Where the comparison of this gallery with `url` stands, if one was asked for.
 pub fn status(conn: &Connection, gallery_id: i64, url: &str) -> Result<Option<Status>> {
-    let Some((_, c)) = recognise(url) else {
+    let Some((_, c)) = recognize(url) else {
         return Ok(None);
     };
     let row: Option<(String, String, i64, String)> = conn

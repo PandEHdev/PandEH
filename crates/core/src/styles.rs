@@ -1,12 +1,12 @@
-//! Tag highlighting: tagsets of per-tag colour, weight (-99 to 99 as on
+//! Tag highlighting: tagsets of per-tag color, weight (-99 to 99 as on
 //! E-Hentai's My Tags, and 100, which only categories get on their own), "hidden" and "watched".
 //!
-//! Highlighted tags are drawn in their colour and ordered by weight, heaviest
-//! first; negative weights go after unflagged tags. A tag with no colour of its
+//! Highlighted tags are drawn in their color and ordered by weight, heaviest
+//! first; negative weights go after unflagged tags. A tag with no color of its
 //! own takes its tagset's, else blue, or red when hidden or weighted below zero. A hidden tag keeps every gallery carrying it out of the library
 //! lists. Only enabled tagsets count; when a tag appears in several, the
 //! entry with the highest weight wins. Gallery categories are highlighted first in their
-//! usual colours without any tagset; a new tagset starts with them, to recolour.
+//! usual colors without any tagset; a new tagset starts with them, to recolor.
 
 use crate::tags;
 use anyhow::Result;
@@ -18,7 +18,7 @@ pub struct Tagset {
     pub id: i64,
     pub name: String,
     pub enabled: bool,
-    /// Default colour for tags in this set that have none of their own ("" = no colour).
+    /// Default color for tags in this set that have none of their own ("" = no color).
     pub color: String,
     pub count: i64,
 }
@@ -50,7 +50,7 @@ pub const CATEGORY_WEIGHT: i64 = MAX_WEIGHT;
 /// A new entry's weight, as on E-Hentai.
 pub const DEFAULT_WEIGHT: i64 = 10;
 
-/// The colour of a flagged tag with none of its own and no tagset colour (as on E-Hentai).
+/// The color of a flagged tag with none of its own and no tagset color (as on E-Hentai).
 pub fn default_color(weight: i64, hidden: bool) -> [u8; 3] {
     if hidden || weight < 0 {
         [0xFF, 0x66, 0x66]
@@ -60,8 +60,8 @@ pub fn default_color(weight: i64, hidden: bool) -> [u8; 3] {
 }
 
 /// How a flagged tag is drawn, as E-Hentai draws it: (text, border, gradient
-/// centre, gradient edge). Dark text on bright colours, light on dark; the
-/// gradient runs between the colour and a shade 32 steps darker.
+/// center, gradient edge). Dark text on bright colors, light on dark; the
+/// gradient runs between the color and a shade 32 steps darker.
 pub fn chip_colors(c: [u8; 3]) -> ([u8; 3], [u8; 3], [u8; 3], [u8; 3]) {
     let dark = c.map(|v| v.saturating_sub(32));
     let bright = 0.299 * c[0] as f64 + 0.587 * c[1] as f64 + 0.114 * c[2] as f64 > 151.0;
@@ -255,8 +255,8 @@ pub fn effective(conn: &Connection) -> Result<HashMap<i64, Effective>> {
             || e.hidden;
         out.insert(r.get(0)?, Effective { hidden, ..e });
     }
-    // Categories always show, first and in E-Hentai's colours, as on the site: whichever
-    // tagsets are on. An enabled tagset's own entry for one (a colour, a weight) wins.
+    // Categories always show, first and in E-Hentai's colors, as on the site: whichever
+    // tagsets are on. An enabled tagset's own entry for one (a color, a weight) wins.
     let mut st = conn.prepare_cached("SELECT id, name FROM tags WHERE namespace='category'")?;
     for row in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
         let (id, name) = row?;
@@ -329,8 +329,8 @@ pub fn import_sets(conn: &mut Connection, sets: &[ImportedSet]) -> Result<usize>
     Ok(n)
 }
 
-/// The colour of a gallery category, as E-Hentai shows them. Categories other
-/// sites use, and galleries with none ("uncategorized"), are grey.
+/// The color of a gallery category, as E-Hentai shows them. Categories other
+/// sites use, and galleries with none ("uncategorized"), are gray.
 pub fn category_color(name: &str) -> [u8; 3] {
     match name.trim().to_lowercase().replace(['-', '_'], " ").as_str() {
         "doujinshi" => [0x9e, 0x27, 0x20],
@@ -367,7 +367,7 @@ pub const CATEGORIES: &[&str] = &[
 ];
 
 /// Add every category (E-Hentai's, any others in the library, and
-/// "uncategorized") to a tagset in its usual colour, so it can be recoloured
+/// "uncategorized") to a tagset in its usual color, so it can be recolored
 /// there. Categories the tagset already has are left as they are. Returns how
 /// many were added.
 pub fn add_categories(conn: &Connection, tagset: i64) -> Result<usize> {
@@ -425,7 +425,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chips_are_coloured_as_on_the_site() {
+    fn chips_are_colored_as_on_the_site() {
         // From the site's own My Tags page: white, and #745EFF.
         assert_eq!(
             chip_colors([0xFF, 0xFF, 0xFF]),

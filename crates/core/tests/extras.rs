@@ -1296,7 +1296,7 @@ fn a_newer_version_is_found_and_takes_over_the_older_ones_data() {
     )
     .unwrap();
     tags::add(&conn, old, "female", "glasses", tags::SOURCE_USER).unwrap();
-    let col = collections::create(&conn, "Favourites").unwrap();
+    let col = collections::create(&conn, "Favorites").unwrap();
     collections::add(&conn, col, &[old]).unwrap();
     db::add_source(&conn, old, "https://e-hentai.org/g/1/abc/", "e-hentai").unwrap();
     query::set_progress(&conn, old, 3, false, true, query::today()).unwrap();
@@ -1335,6 +1335,44 @@ fn a_newer_version_is_found_and_takes_over_the_older_ones_data() {
     assert!(!internal::has(&conn, new, internal::CARRIED_OVER).unwrap());
     assert!(trash::queued(&conn).unwrap().is_empty());
     assert!(history::undo(&mut conn, entry).is_err(), "only once");
+
+    // The other way round, the older copy kept: what is the user's on the newer one moves to
+    // it, but not its link (to a version this copy isn't), and the newer one is queued.
+    conn.execute(
+        "UPDATE galleries SET rating=0, user_comment='' WHERE id=?1",
+        [old],
+    )
+    .unwrap();
+    conn.execute("UPDATE galleries SET rating=4 WHERE id=?1", [new])
+        .unwrap();
+    db::add_source(&conn, new, "https://e-hentai.org/g/2/def/", "e-hentai").unwrap();
+    // Read past the older copy's end: it continues at its last page.
+    conn.execute(
+        "UPDATE galleries SET last_page=6, last_read_at=9000000000000 WHERE id=?1",
+        [new],
+    )
+    .unwrap();
+    let used = versions::keep_older(&conn, new, old).unwrap();
+    assert!(used.queued && used.carried.links == 0);
+    let kept: (f64, i64) = conn
+        .query_row(
+            "SELECT rating, last_page FROM galleries WHERE id=?1",
+            [old],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(kept, (4.0, 4));
+    assert_eq!(db::sources(&conn, old).unwrap().len(), 1);
+    assert_eq!(trash::queued(&conn).unwrap().len(), 1);
+    let entry = history::list(&conn, 1).unwrap()[0].id;
+    history::undo(&mut conn, entry).unwrap();
+    assert!(trash::queued(&conn).unwrap().is_empty());
+    conn.execute(
+        "UPDATE galleries SET rating=0, last_page=0, last_read_at=NULL WHERE id=?1",
+        [new],
+    )
+    .unwrap();
+
     let done = versions::carry_over(&conn, old, new).unwrap();
     assert_eq!(done.tags_added.len(), done.tags);
 
@@ -2147,7 +2185,7 @@ fn the_undo_key_takes_back_what_was_done_by_hand_and_the_group_with_it() {
     assert!(last.summary.starts_with("Not duplicates"));
     assert_eq!((last.galleries, last.files), (2, false));
 
-    // What PandEH does by itself afterwards isn't what the key takes back.
+    // What PandEH does by itself afterward isn't what the key takes back.
     history::by_itself(&conn, |cn| {
         history::change(cn, "rating", "By itself", &[c], |_| Ok(()))
     })

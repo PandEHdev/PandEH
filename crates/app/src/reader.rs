@@ -619,6 +619,9 @@ impl App {
     pub fn read_gallery(&mut self, gid: i64) -> bool {
         let idx = match self.ids.iter().position(|g| *g == gid) {
             Some(i) => i,
+            // Another copy of a group: in the place of the one listed, so next and previous
+            // go on from there.
+            None if self.stand_in(gid).is_some() => self.stand_in(gid).unwrap_or_default(),
             None => {
                 self.ids.push(gid);
                 // Just downloaded, say, and not listed yet: gone to when it is.
@@ -803,7 +806,7 @@ impl App {
     }
 
     /// The gallery after (or before) `idx` in the list, past those marked for deletion and
-    /// those hidden (shown greyed out in the library; a search for them goes through them).
+    /// those hidden (shown grayed out in the library; a search for them goes through them).
     fn step_from(&self, idx: usize, forward: bool) -> Option<usize> {
         let (marked, hidden) = (self.skips_marked(), !self.spec.asks_for_hidden());
         let skip = |id: i64| {
@@ -813,6 +816,18 @@ impl App {
         step_index(&self.ids, idx, forward, |id| {
             skip(id) && (forward || !self.marked_reading.contains(&id))
         })
+    }
+
+    /// Put a copy of a gallery group in the list in place of the one that stands for the
+    /// group there, until the list is next read: its place, or None when none is listed.
+    fn stand_in(&mut self, gid: i64) -> Option<usize> {
+        let ids = self.groups.of(gid)?.ids();
+        let at = self.ids.iter().position(|id| ids.contains(id))?;
+        self.ids[at] = gid;
+        if let Some(row) = self.rows.get_mut(at) {
+            row.id = gid;
+        }
+        Some(at)
     }
 
     /// The list was read again while a gallery is open: the reader follows it to its new
@@ -831,6 +846,15 @@ impl App {
             r.list_idx = at;
             return;
         }
+        if let Some(at) = self.stand_in(gid) {
+            if let Some(r) = self.reader.as_mut() {
+                r.list_idx = at;
+            }
+            return;
+        }
+        let Some(r) = self.reader.as_mut() else {
+            return;
+        };
         if !self.tools.hidden_ids.contains(&gid) || old.get(r.list_idx) != Some(&gid) {
             return;
         }
@@ -1240,6 +1264,7 @@ impl App {
             // Library-only actions do nothing here.
             Action::OpenSelected
             | Action::FocusSearch
+            | Action::GroupGalleries
             | Action::ToggleDetails
             | Action::ToggleSidebar
             | Action::OpenLookup
@@ -1388,10 +1413,21 @@ impl App {
             }
             let all_hidden = scope.iter().all(|id| self.tools.hidden_ids.contains(id));
             let hide = if all_hidden { "Unhide" } else { "Hide" };
+            if scope.len() > 1 {
+                let resp = ui.button(format!("Group {} galleries", scope.len())).on_hover_text(crate::groups_ui::TOGETHER_TIP);
+                if crate::keys::KeyTip::key_tip(resp, &self.bindings, Action::GroupGalleries).clicked() {
+                    act = 22;
+                    ui.close();
+                }
+            }
+            if scope.iter().any(|id| self.groups.of(*id).is_some()) && ui.button("Ungroup").on_hover_text(crate::groups_ui::UNGROUP_TIP).clicked() {
+                act = 23;
+                ui.close();
+            }
             let hide = if scope.len() == 1 { hide.to_string() } else { format!("{hide} {} galleries", scope.len()) };
             let resp = ui
                 .button(hide)
-                .on_hover_text("Hidden galleries are left out of the library and the Dupe Checker, and passed over while reading. Nothing is moved or deleted; View → Show hidden galleries shows them greyed out");
+                .on_hover_text("Hidden galleries are left out of the library and the Dupe Checker, and passed over while reading. Nothing is moved or deleted; View → Show hidden galleries shows them grayed out");
             if crate::keys::KeyTip::key_tip(resp, &self.bindings, Action::HideGallery).clicked() {
                 act = if all_hidden { 8 } else { 7 };
                 ui.close();
@@ -1425,6 +1461,8 @@ impl App {
             6 => self.reset_page(&ctx, scope),
             5 => self.ask_delete(scope),
             7 | 8 => self.hide_ids(&ctx, scope, act == 7),
+            22 => self.group_galleries(&ctx, vec![scope], None),
+            23 => self.ungroup(&ctx, scope),
             19 | 20 => self.set_updates(&ctx, scope, act == 20),
             21 => self.set_update_way(&ctx, scope, update_way.flatten()),
             11 => {
@@ -1485,6 +1523,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .as_ref()
         .map(|r| pandeh_core::log::on_gallery(r.g.id));
     let ctx = ui.ctx().clone();
+    // Opened again at the start (Remember your place), in fullscreen as it was.
+    if std::mem::take(&mut app.place.fullscreen) && !app.fullscreen {
+        app.fullscreen = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+    }
     if !app.fullscreen {
         menu_bar(app, ui);
         status_bar(app, ui);
@@ -1939,7 +1982,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         hover_strip(app, ui, view);
     }
 
-    // Damaged or mislabelled files noticed while decoding go to the Problems list.
+    // Damaged or mislabeled files noticed while decoding go to the Problems list.
     let found = app.loader.take_problems();
     if !found.is_empty() {
         app.tools_invalidate();
@@ -2597,7 +2640,7 @@ fn hover_strip(app: &mut App, ui: &mut egui::Ui, view: Rect) {
     if r.strip_shown {
         page_strip(app, ui, Some(strip));
     } else if let Some(r) = app.reader.as_mut() {
-        // Shown again: centred on the page then.
+        // Shown again: centered on the page then.
         r.strip_centered = None;
     }
 }

@@ -11,6 +11,7 @@ pub mod export;
 pub mod filehash;
 pub mod fingerprint;
 pub mod formats;
+pub mod groups;
 pub mod history;
 pub mod inbox;
 pub mod internal;

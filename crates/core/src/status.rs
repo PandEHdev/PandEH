@@ -30,6 +30,8 @@ pub enum Marker {
     /// A newer version of a gallery you had, not a new gallery: it took over from an older
     /// copy (which may be deleted since), or an older version of it is still here.
     UpdatedCopy,
+    /// In a gallery group: shown with its other copies as one.
+    Grouped,
 }
 
 /// Below this share of the site's size a copy counts as smaller than on the site (an
@@ -42,7 +44,7 @@ pub const SMALLER_SHARE: f64 = 0.9;
 pub const IGNORE_SIZES: &str = "ignore_sizes";
 
 impl Marker {
-    pub const ALL: [Marker; 9] = [
+    pub const ALL: [Marker; 10] = [
         Marker::NeverLookedUp,
         Marker::LookupWaiting,
         Marker::LookupReview,
@@ -52,6 +54,7 @@ impl Marker {
         Marker::MarkedForDeletion,
         Marker::SmallerThanSite,
         Marker::UpdatedCopy,
+        Marker::Grouped,
     ];
 
     /// The name as shown, after `internal:`.
@@ -66,6 +69,7 @@ impl Marker {
             Marker::MarkedForDeletion => "marked for deletion",
             Marker::SmallerThanSite => "smaller than on site",
             Marker::UpdatedCopy => "updated copy",
+            Marker::Grouped => "grouped",
         }
     }
 
@@ -98,6 +102,9 @@ impl Marker {
                 ns = crate::internal::NAMESPACE,
                 carried = crate::internal::CARRIED_OVER,
             ),
+            Marker::Grouped => "g.id IN (SELECT i.gallery_id FROM gallery_group_items i WHERE EXISTS (SELECT 1 FROM gallery_group_items o
+                JOIN galleries og ON og.id=o.gallery_id WHERE o.group_id=i.group_id AND o.gallery_id<>i.gallery_id AND og.missing=0))"
+                .into(),
             Marker::SmallerThanSite => format!(
                 "(g.site_size > 0 AND g.size_bytes < g.site_size * {SMALLER_SHARE}
                   AND (g.kind = {folder} OR g.id IN (SELECT gt.gallery_id FROM gallery_tags gt JOIN tags t ON t.id = gt.tag_id WHERE t.namespace = '{ns}' AND t.name = '{img}'))

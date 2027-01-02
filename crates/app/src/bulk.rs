@@ -200,6 +200,7 @@ impl App {
         self.tags_changed_all();
         self.bulk.manager_rows = None;
         self.tools_invalidate();
+        self.refresh_groups();
         // Duplicate groups go by tags too (language, "already uploaded").
         if self.tools.dupes.is_some() {
             self.load_saved_dupes();
@@ -475,29 +476,20 @@ pub fn collections_section(app: &mut App, ui: &mut egui::Ui) {
         view = Some(None);
     }
     for c in &app.bulk.collections {
-        ui.horizontal(|ui| {
-            let active = app.spec.collection == Some(c.id);
-            if ui
-                .selectable_label(active, format!("{}  ({})", c.name, c.count))
-                .clicked()
-            {
-                view = Some(Some(c.id));
-            }
-            if app.bulk.confirm_delete != Some(c.id) {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("✖")
-                        .on_hover_text("Delete this collection")
-                        .clicked()
-                    {
-                        app.bulk.confirm_delete = Some(c.id);
-                    }
-                });
-            }
-        });
+        let active = app.spec.collection == Some(c.id);
+        let asked = app.bulk.confirm_delete == Some(c.id);
+        let name = format!("{}  ({})", c.name, c.count);
+        let cross = (!asked).then_some("Delete this collection");
+        let (pick, delete_it) = crate::widgets::named_row(ui, active, &name, "", cross);
+        if pick {
+            view = Some(Some(c.id));
+        }
+        if delete_it {
+            app.bulk.confirm_delete = Some(c.id);
+        }
         // Under the name: beside it, the panel is too narrow for both.
         if app.bulk.confirm_delete == Some(c.id) {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .small_button(egui::RichText::new("Really delete").color(RED))
                     .on_hover_text("Deletes the collection, not its galleries")
@@ -725,7 +717,7 @@ pub fn rename_editor(app: &mut App, ui: &mut egui::Ui, g: &pandeh_core::query::G
     let (enter, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
     let mut go = enter;
     let mut keep = !esc;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         go |= ui
             .add_enabled(!safe.is_empty(), egui::Button::new("Rename").small())
             .clicked();
@@ -792,6 +784,7 @@ pub fn bulk_panel(app: &mut App, ui: &mut egui::Ui) {
     let mut updates: Option<(Vec<i64>, bool)> = None;
     let mut update_way = None;
     let mut hide = false;
+    let mut group: Option<bool> = None;
     use crate::keys::Action;
     let keys = &app.bindings;
     let fav_hint = format!(
@@ -843,9 +836,16 @@ pub fn bulk_panel(app: &mut App, ui: &mut egui::Ui) {
                 set_read = Some(true);
             }
             let all_hidden = app.multi.iter().all(|id| app.tools.hidden_ids.contains(id));
-            let resp = ui.button(if all_hidden { "Unhide" } else { "Hide" }).on_hover_text("Hidden galleries are left out of the library and the Dupe Checker, and passed over while reading. Nothing is moved or deleted; View → Show hidden galleries shows them greyed out");
+            let resp = ui.button(if all_hidden { "Unhide" } else { "Hide" }).on_hover_text("Hidden galleries are left out of the library and the Dupe Checker, and passed over while reading. Nothing is moved or deleted; View → Show hidden galleries shows them grayed out");
             hide = crate::keys::KeyTip::key_tip(resp, &app.bindings, crate::keys::Action::HideGallery).clicked();
             let picked: Vec<i64> = app.multi.iter().copied().collect();
+            let resp = ui.button("Group these").on_hover_text(crate::groups_ui::TOGETHER_TIP);
+            if crate::keys::KeyTip::key_tip(resp, &app.bindings, Action::GroupGalleries).clicked() {
+                group = Some(true);
+            }
+            if picked.iter().any(|id| app.groups.of(*id).is_some()) && ui.button("Ungroup").on_hover_text(crate::groups_ui::UNGROUP_TIP).clicked() {
+                group = Some(false);
+            }
             let (label, on) = app.updates_label(&picked);
             if ui.button(label).on_hover_text(crate::tools::UPDATES_TIP).clicked() {
                 updates = Some((picked.clone(), on));
@@ -865,6 +865,14 @@ pub fn bulk_panel(app: &mut App, ui: &mut egui::Ui) {
     });
     if hide {
         app.toggle_hidden(&ctx);
+    }
+    match group {
+        Some(true) => app.group_selected(&ctx),
+        Some(false) => {
+            let ids = app.targets();
+            app.ungroup(&ctx, ids);
+        }
+        None => {}
     }
     if let Some((ids, on)) = updates {
         app.set_updates(&ctx, ids, on);

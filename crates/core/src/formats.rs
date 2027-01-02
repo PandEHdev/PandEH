@@ -437,7 +437,7 @@ fn recover_jpeg(bytes: &[u8]) -> Option<Rgba> {
     let (w, h) = (info.width as u32, info.height as u32);
     check_pixels(w.into(), h.into()).ok()?;
     let mut data = vec![0u8; w as usize * h as usize * 4];
-    // Rows decoded before the damage stay in the buffer; the rest is left grey.
+    // Rows decoded before the damage stay in the buffer; the rest is left gray.
     for px in data.as_chunks_mut::<4>().0.iter_mut() {
         px.copy_from_slice(&[128, 128, 128, 255]);
     }

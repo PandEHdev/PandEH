@@ -112,7 +112,7 @@ pub struct ScanReport {
     pub changed: Vec<i64>,
     /// Galleries new in the library.
     pub new: Vec<i64>,
-    pub cancelled: bool,
+    pub canceled: bool,
     /// Only the files it was given were looked at (see `scan_files`), not the library.
     pub files_only: bool,
     pub elapsed: Duration,
@@ -326,12 +326,12 @@ struct WorkerCtx {
 
 fn worker(ctx: WorkerCtx) {
     for job in ctx.jobs_rx.iter() {
-        let cancelled = ctx.progress.cancel.load(Ordering::Relaxed);
+        let canceled = ctx.progress.cancel.load(Ordering::Relaxed);
         match job {
             Job::Stop => break,
             Job::Dir { rel, mtime } => {
                 let _on = crate::log::on_file(&rel);
-                if !cancelled {
+                if !canceled {
                     match list_dir(&ctx, &rel, mtime) {
                         Ok(l) => {
                             ctx.progress.dirs_listed.fetch_add(1, Ordering::Relaxed);
@@ -348,7 +348,7 @@ fn worker(ctx: WorkerCtx) {
             }
             Job::Archive { rel, size, mtime } => {
                 let _on = crate::log::on_file(&rel);
-                if !cancelled {
+                if !canceled {
                     match read_archive(&ctx, &rel, size, mtime) {
                         Ok(Some(f)) => {
                             let _ = ctx.out.send(Msg::Archive(f));
@@ -1170,7 +1170,7 @@ fn scan_inner(
 
     if progress.cancel.load(Ordering::Relaxed) {
         // A partial scan proves nothing about what is gone; keep what was added.
-        report.cancelled = true;
+        report.canceled = true;
         return Ok(report);
     }
 

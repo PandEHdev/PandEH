@@ -863,6 +863,33 @@ pub fn add_missing_languages(conn: &Connection) -> Result<usize> {
     Ok(n)
 }
 
+/// Who translated it, as its name says: the bracketed part after the title that is neither the
+/// language nor an extra ("[English] [Some TL]", "{Some TL}"), or a Chinese group's name, which
+/// says the language too.
+pub fn translator_in(name: &str) -> Option<String> {
+    let parts = name_parts(name);
+    if let Some(l) = &parts.language {
+        let marks = LANGUAGE_MARKERS.iter().flat_map(|(_, m)| m.iter());
+        // The marks inside it: all of it is only the language ("中国翻訳").
+        let left = marks.fold(l.clone(), |s, m| s.replace(m, ""));
+        if left != *l && left.chars().filter(|c| c.is_alphanumeric()).count() > 1 {
+            return Some(l.clone());
+        }
+    }
+    parts.language.as_ref()?;
+    parts.extras.iter().find_map(|e| {
+        let inner = e.strip_prefix(['[', '{', '【'])?;
+        let inner = inner.trim_end_matches([']', '}', '】']).trim();
+        let lower = inner.to_lowercase();
+        let extra = EXTRAS.contains(&lower.as_str())
+            || lower.starts_with("dl")
+            || lower.starts_with("digital")
+            || !editions_in(e).is_empty()
+            || language_of(inner).is_some();
+        (!extra && inner.chars().any(char::is_alphabetic)).then(|| inner.to_string())
+    })
+}
+
 /// A gallery name taken apart: `(Event) [Circle (Artist)] Title (Parody) [Language] [Extra]`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NameParts {

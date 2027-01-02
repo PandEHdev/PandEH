@@ -191,7 +191,7 @@ fn unexpected(body: &str) -> Failure {
         let saved = pandeh_core::log::save_page("unreadable-page", body)
             .map(|p| format!(" (saved as {})", p.display()))
             .unwrap_or_default();
-        format!("a page PandEH does not recognise: \"{text}\"{saved}")
+        format!("a page PandEH does not recognize: \"{text}\"{saved}")
     })
 }
 
@@ -317,7 +317,7 @@ pub fn parse_search(html: &str, base: &str) -> Result<Vec<Candidate>, Failure> {
 }
 
 /// Whether a result is in the signed-in user's favorites: the site draws its date
-/// in the favorite category's colour, with the category's name as its title, as in
+/// in the favorite category's color, with the category's name as its title, as in
 /// `<div style="border-color:#000;…" onclick="…" id="posted_<gid>" title="Downloaded">`
 /// (attributes in that order, as served in 2026). In every results layout.
 pub fn favorited(html: &str, gid: &str) -> bool {
@@ -351,7 +351,7 @@ pub fn favorite_category(html: &str, gid: &str) -> Option<String> {
 /// style="background-position:-16px -21px">`. The star strip moves left 16 px per star
 /// missing from five, and down to the half-star row (-21 px) when the last one is half.
 fn listed_rating(seg: &str) -> Option<f64> {
-    // Only plain "ir": a gallery you rated draws your rating instead, coloured ("ir irb"),
+    // Only plain "ir": a gallery you rated draws your rating instead, colored ("ir irb"),
     // which is not the site's average.
     let (_, rest) = seg.split_once("class=\"ir\"")?;
     let style = rest.split_once('>')?.0;
@@ -1020,7 +1020,7 @@ impl Provider for EHentai {
         url: &str,
     ) -> Option<Result<crate::FavoritePopup, Failure>> {
         let (_, c) =
-            crate::recognise(url).filter(|(prov, _)| prov.pace_key() == self.pace_key())?;
+            crate::recognize(url).filter(|(prov, _)| prov.pace_key() == self.pace_key())?;
         // The popup "Add to Favorites" opens: reading it changes nothing (the form posts).
         let popup = format!(
             "{}gallerypopups.php?gid={}&t={}&act=addfav",
@@ -1066,7 +1066,7 @@ impl Provider for EHentai {
         p: usize,
     ) -> Option<Result<GalleryPages, Failure>> {
         let (_, c) =
-            crate::recognise(url).filter(|(prov, _)| prov.pace_key() == self.pace_key())?;
+            crate::recognize(url).filter(|(prov, _)| prov.pace_key() == self.pace_key())?;
         let page = on_exhentai(&c.url)
             .filter(|_| self.site == EX_SITE)
             .unwrap_or_else(|| c.url.clone());
@@ -1109,7 +1109,7 @@ impl Provider for EHentai {
             return Some(Err(f));
         }
         // The last cover search page as the site sent it, kept in the logs folder (one file, replaced
-        // each time): what decided a review can be looked at afterwards.
+        // each time): what decided a review can be looked at afterward.
         let _ = pandeh_core::log::save_page("last-cover-search", &r.body);
         Some(parse_search(&r.body, self.base))
     }
@@ -1783,14 +1783,14 @@ mod comment_tests {
             ),
             Some(4.5)
         );
-        // A gallery you rated shows your rating, coloured: not the site's average.
+        // A gallery you rated shows your rating, colored: not the site's average.
         assert_eq!(
             listed_rating(
                 r#"<div id="rating_image" class="ir irb" style="background-position: 0px -1px;"><img></div>"#
             ),
             None
         );
-        // In any colour (yours: red "irr" 0.5-2, green "irg" 2.5-4, blue "irb" 4.5-5); plain is the average.
+        // In any color (yours: red "irr" 0.5-2, green "irg" 2.5-4, blue "irb" 4.5-5); plain is the average.
         assert_eq!(
             listed_rating(
                 r#"<div id="rating_image" class="ir irg" style="background-position: -32px -21px;"><img></div>"#

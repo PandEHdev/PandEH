@@ -805,11 +805,11 @@ fn remove_look_alikes(
 /// resized or converted copies stay well under it; different pictures are near half.
 pub const LOOK_ALIKE_BITS: u32 = 20;
 
-/// A 256-bit difference hash of a picture: shrunk to 17x16 grey, each bit says whether a
-/// pixel is brighter than its right-hand neighbour. Survives resizing and re-saving.
+/// A 256-bit difference hash of a picture: shrunk to 17x16 gray, each bit says whether a
+/// pixel is brighter than its right-hand neighbor. Survives resizing and re-saving.
 pub fn picture_hash(img: &crate::decode::Rgba) -> Result<[u64; 4]> {
     let small = crate::decode::resize(img.clone(), 17, 16)?;
-    let grey: Vec<u32> = small
+    let gray: Vec<u32> = small
         .data
         .as_chunks::<4>()
         .0
@@ -819,7 +819,7 @@ pub fn picture_hash(img: &crate::decode::Rgba) -> Result<[u64; 4]> {
     let mut h = [0u64; 4];
     for y in 0..16 {
         for x in 0..16 {
-            if grey[y * 17 + x] > grey[y * 17 + x + 1] {
+            if gray[y * 17 + x] > gray[y * 17 + x + 1] {
                 let bit = y * 16 + x;
                 h[bit / 64] |= 1 << (bit % 64);
             }

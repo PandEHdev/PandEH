@@ -72,11 +72,7 @@ pub fn find(conn: &Connection, only: Option<&[i64]>) -> Result<Vec<Version>> {
         let rows = st.query_map([], |r| r.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
-    let ignored: HashSet<(i64, i64)> = {
-        let mut st = conn.prepare("SELECT a, b FROM dupe_ignored")?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        rows.flatten().collect()
-    };
+    let ignored = crate::dupes::not_paired(conn)?;
     let only: Option<HashSet<i64>> = only.map(|ids| ids.iter().copied().collect());
 
     // Which galleries hold each page.
@@ -203,10 +199,7 @@ pub fn to_newest(conn: &Connection, pairs: Vec<Version>) -> Result<Vec<Version>>
             v.shared = shared;
             v.newer_pages = up.newer_pages;
         }
-        let ignored: bool = conn
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM dupe_ignored WHERE a=?1 AND b=?2)")?
-            .query_row([v.older.min(v.newer), v.older.max(v.newer)], |r| r.get(0))?;
-        if !ignored {
+        if !crate::dupes::is_not_paired(conn, v.older, v.newer)? {
             out.push(v);
         }
     }
@@ -236,6 +229,8 @@ pub struct Carried {
     pub tags_added: Vec<(String, String)>,
     pub collections_added: Vec<i64>,
     pub links_added: Vec<String>,
+    /// It took the older copy's place in its gallery group.
+    pub in_group: bool,
     pub before: Before,
 }
 
@@ -260,6 +255,13 @@ pub struct Before {
 /// older copy continues at its last page, before the new ones). The older copy
 /// itself is not touched.
 pub fn carry_over(conn: &Connection, older: i64, newer: i64) -> Result<Carried> {
+    carry(conn, older, newer, false)
+}
+
+/// `carry_over`, or the other way round (`back`): an older copy is kept, and gets what is the
+/// user's on a newer one. Not its site links, which are to a version this copy isn't: linked
+/// to it, PandEH would take it for the newest. Read past its end, it continues at its last page.
+fn carry(conn: &Connection, older: i64, newer: i64, back: bool) -> Result<Carried> {
     // Unchecked: called with a shared connection too (a newer version just downloaded).
     // Inside another transaction (many at once: db::in_steps) it is part of that one.
     let own = conn
@@ -336,7 +338,11 @@ pub fn carry_over(conn: &Connection, older: i64, newer: i64) -> Result<Carried> 
         "INSERT OR IGNORE INTO collection_items(collection_id, gallery_id, position) SELECT collection_id, ?2, position FROM collection_items WHERE gallery_id=?1",
         params![older, newer],
     )?;
-    let links: Vec<(String, String)> = crate::db::sources(conn, older)?;
+    let links: Vec<(String, String)> = if back {
+        Vec::new()
+    } else {
+        crate::db::sources(conn, older)?
+    };
     for (url, site) in links {
         let had: Option<i64> = conn
             .query_row(
@@ -359,15 +365,23 @@ pub fn carry_over(conn: &Connection, older: i64, newer: i64) -> Result<Carried> 
                 |r| r.get(0),
             )
             .optional()?;
-        let page: i64 = match name {
+        let page: Option<i64> = match name {
             Some(n) => conn
                 .query_row(
                     "SELECT idx FROM pages WHERE gallery_id=?1 AND filename=?2",
                     params![newer, n],
                     |r| r.get(0),
                 )
-                .optional()?
-                .unwrap_or(0),
+                .optional()?,
+            None => None,
+        };
+        let page = match page {
+            Some(p) => p,
+            None if back && last_page > 0 => conn.query_row(
+                "SELECT COALESCE(MAX(idx), 0) FROM pages WHERE gallery_id=?1 AND idx<=?2",
+                params![newer, last_page],
+                |r| r.get(0),
+            )?,
             None => 0,
         };
         // The newer copy has pages the older did not, so it is not finished just because the older was.
@@ -377,6 +391,7 @@ pub fn carry_over(conn: &Connection, older: i64, newer: i64) -> Result<Carried> 
         )?;
         done.page = Some(page);
     }
+    done.in_group = crate::groups::take_place(conn, older, newer)?;
     crate::internal::set(conn, newer, crate::internal::CARRIED_OVER, true)?;
     if let Some(tx) = own {
         tx.commit()?;
@@ -404,6 +419,24 @@ pub fn use_instead(
     reason: &str,
     what: &str,
 ) -> Result<Used> {
+    replace(conn, other, keep, reason, what, false)
+}
+
+/// Keep `keep`, an older copy, instead of `other`, a newer version of it (or another older
+/// one): as `use_instead`, but the site links stay behind (`carry`).
+pub fn keep_older(conn: &Connection, other: i64, keep: i64) -> Result<Used> {
+    let reason = crate::trash::reason::OLDER_KEPT;
+    replace(conn, other, keep, reason, "Kept an older version", true)
+}
+
+fn replace(
+    conn: &Connection,
+    other: i64,
+    keep: i64,
+    reason: &str,
+    what: &str,
+    back: bool,
+) -> Result<Used> {
     let (missing, waiting): (bool, bool) = conn.query_row(
         "SELECT missing<>0, EXISTS(SELECT 1 FROM delete_queue WHERE gallery_id=?1) FROM galleries WHERE id=?1",
         [other],
@@ -411,7 +444,7 @@ pub fn use_instead(
     )?;
     let queued = !missing && !waiting;
     let summary = format!("{what}: {}", crate::history::names(conn, &[other, keep]));
-    let carried = carry_over(conn, other, keep)?;
+    let carried = carry(conn, other, keep, back)?;
     crate::history::record_carry(conn, other, keep, &carried, queued, &summary)?;
     let forgotten = missing && forget_missing(conn, other)?;
     if queued {
@@ -546,11 +579,7 @@ pub fn find_by_content(
         let rows = st.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
-    let ignored: HashSet<(i64, i64)> = {
-        let mut st = conn.prepare("SELECT a, b FROM dupe_ignored")?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        rows.flatten().collect()
-    };
+    let ignored = crate::dupes::not_paired(conn)?;
     let known: HashSet<(i64, i64)> = known.iter().map(|v| (v.older, v.newer)).collect();
     let only: Option<HashSet<i64>> = only.map(|ids| ids.iter().copied().collect());
 

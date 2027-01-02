@@ -8,7 +8,7 @@
 //! must carry the key from Settings. Nothing from the browser but the page's
 //! gallery data is sent: no cookies.
 
-use crate::{apply, recognise, title_score, Metadata, Provider};
+use crate::{apply, recognize, title_score, Metadata, Provider};
 use anyhow::Result;
 use pandeh_core::log as L;
 use pandeh_core::rusqlite::{params, Connection, OptionalExtension};
@@ -106,7 +106,7 @@ impl Sent {
             size: v["size"].as_i64().filter(|b| *b > 0),
             origin: s("origin"),
         };
-        (recognise(&sent.url).is_some() && !sent.title.is_empty()).then_some(sent)
+        (recognize(&sent.url).is_some() && !sent.title.is_empty()).then_some(sent)
     }
 
     pub fn to_json(&self) -> Value {
@@ -116,7 +116,7 @@ impl Sent {
     }
 
     fn metadata(&self) -> Metadata {
-        let site = recognise(&self.url);
+        let site = recognize(&self.url);
         let published = site.as_ref().is_some_and(|(p, _)| {
             p.site() == crate::schale::SITE || p.site() == crate::hentainexus::SITE
         });
@@ -218,7 +218,7 @@ pub fn find_local(conn: &Connection, sent: &Sent, limit: usize) -> Result<Vec<Lo
 
 /// Link a gallery here to the sent page and apply its tags (no request to the site).
 pub fn link(conn: &Connection, gallery_id: i64, sent: &Sent) -> Result<()> {
-    let Some((p, c)) = recognise(&sent.url) else {
+    let Some((p, c)) = recognize(&sent.url) else {
         anyhow::bail!("not a gallery link PandEH knows")
     };
     let folder: String = conn.query_row(
@@ -280,7 +280,7 @@ pub enum Outcome {
 /// A page sent from the browser: refresh the gallery already linked to it,
 /// link the one gallery here that is clearly it, or wait for the download.
 pub fn receive(conn: &Connection, sent: &Sent, now_ms: i64) -> Result<Outcome> {
-    let Some((_, c)) = recognise(&sent.url) else {
+    let Some((_, c)) = recognize(&sent.url) else {
         anyhow::bail!("not a gallery link PandEH knows")
     };
     // The copy the gallery page names: the one kept, not one waiting in the delete queue.
@@ -315,7 +315,7 @@ pub fn receive(conn: &Connection, sent: &Sent, now_ms: i64) -> Result<Outcome> {
 
 /// Keep a sent page until its download is scanned.
 pub fn remember(conn: &Connection, sent: &Sent, now_ms: i64) -> Result<()> {
-    let Some((_, c)) = recognise(&sent.url) else {
+    let Some((_, c)) = recognize(&sent.url) else {
         return Ok(());
     };
     conn.execute(
@@ -936,7 +936,7 @@ fn handle(
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let Some((_, c)) = recognise(&gallery_url) else {
+            let Some((_, c)) = recognize(&gallery_url) else {
                 return json(
                     "400 Bad Request",
                     json!({"error": "not a gallery link PandEH knows"}),
@@ -1094,7 +1094,7 @@ fn handle(
             let gallery_url = match &sent {
                 Some(s) => {
                     remember(conn, s, pandeh_core::now_ms())?;
-                    recognise(&s.url).map(|(_, c)| c.url).unwrap_or_default()
+                    recognize(&s.url).map(|(_, c)| c.url).unwrap_or_default()
                 }
                 None => String::new(),
             };
@@ -1567,7 +1567,7 @@ fn kept_here(conn: &Connection, url: &str) -> Result<Option<(i64, String)>> {
 }
 
 fn linked(conn: &Connection, url: &str, kept: bool) -> Result<Option<(i64, String)>> {
-    let Some((p, c)) = recognise(url) else {
+    let Some((p, c)) = recognize(url) else {
         return Ok(None);
     };
     let sisters = crate::providers()
@@ -1699,9 +1699,9 @@ fn stamp(conn: &Connection) -> Result<(i64, i64, i64, i64, i64, i64)> {
 fn link_key(url: &str) -> Option<(&'static str, String)> {
     // Koakuma's old numbering is a site of its own here: its numbers are other galleries' now.
     if crate::schale::old_numbering(url) {
-        return recognise(url).map(|(_, c)| ("schale-old", format!("{}/{}", c.id, c.token)));
+        return recognize(url).map(|(_, c)| ("schale-old", format!("{}/{}", c.id, c.token)));
     }
-    recognise(url).map(|(p, c)| (p.pace_key(), c.id))
+    recognize(url).map(|(p, c)| (p.pace_key(), c.id))
 }
 
 /// An E-Hentai (or ExHentai) gallery's number, from its link key.
@@ -2051,7 +2051,7 @@ fn koakuma_marks(
     let mut checking = vec![false; listed.len()];
     let mut linked = Vec::new();
     let on_koakuma = |url: &str| {
-        recognise(url)
+        recognize(url)
             .filter(|(p, c)| {
                 p.site() == crate::schale::SITE
                     && !crate::schale::old_numbering(url)
@@ -2341,7 +2341,7 @@ impl Numbered {
                 number,
             });
         }
-        let (p, c) = recognise(url)?;
+        let (p, c) = recognize(url)?;
         (p.site() == crate::schale::SITE && !crate::schale::old_numbering(url)).then_some(())?;
         Some(Numbered {
             koakuma: true,
@@ -2540,7 +2540,7 @@ pub fn known_or_origin(
 /// linked to `url`, which is older than those linked to `newer`. Only for sites whose
 /// version history isn't read from the site itself (E-Hentai's is, see pandeh_core::chain).
 pub fn record_versions(conn: &Connection, url: &str, parent: &str, newer: &[&str]) -> Result<()> {
-    let Some((p, _)) = recognise(url) else {
+    let Some((p, _)) = recognize(url) else {
         return Ok(());
     };
     if p.site() == crate::ehentai::SITE || p.pace_key() == crate::ehentai::SITE {
@@ -2574,7 +2574,7 @@ pub fn newer_versions(conn: &Connection, gallery_id: i64, newer: &[&str]) -> Res
         .filter_map(|u| {
             Some((
                 Numbered::of(u).filter(|n| n.koakuma)?.number,
-                recognise(u)?.1.url,
+                recognize(u)?.1.url,
             ))
         })
         .max();

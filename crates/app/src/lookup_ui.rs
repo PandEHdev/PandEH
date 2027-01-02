@@ -81,8 +81,8 @@ pub struct LookupUi {
     cookie: HashMap<&'static str, String>,
     pub has_session: HashMap<&'static str, bool>,
     confirm_all: bool,
-    /// Candidate covers fetched on request: URL -> texture (None while loading or failed).
-    pub(crate) covers: HashMap<String, Option<egui::TextureHandle>>,
+    /// Candidate covers fetched on request, by address.
+    pub(crate) covers: crate::textures::Covers,
     /// The review entry whose "None of these" box is open, and the link typed there.
     none_of_these: Option<i64>,
     none_link: String,
@@ -179,7 +179,7 @@ impl Default for LookupUi {
             cookie: HashMap::new(),
             has_session: HashMap::new(),
             confirm_all: false,
-            covers: HashMap::new(),
+            covers: Default::default(),
             none_of_these: None,
             none_link: String::new(),
             shown_candidate: HashMap::new(),
@@ -531,9 +531,10 @@ impl App {
         ctx: &egui::Context,
         url: String,
         img: Option<pandeh_core::decode::Rgba>,
+        file: Option<Arc<Vec<u8>>>,
     ) {
         let tex = img.map(|i| crate::textures::upload(ctx, format!("lookup-{url}"), &i));
-        self.lookup.covers.insert(url, tex);
+        self.lookup.covers.insert(url, tex, file);
     }
 
     /// What puts the waiting galleries in order, with the sites as they are set now.
@@ -1252,7 +1253,7 @@ pub fn tab(app: &mut App, ui: &mut egui::Ui) {
             app.stop_lookup();
             let n = pandeh_lookup::cancel_waiting(&app.conn).unwrap_or(0);
             app.tools.message = Some(format!("Took {n} waiting galleries off the queue."));
-            pandeh_core::log::info("lookup", format!("Cancelled {n} waiting galleries"));
+            pandeh_core::log::info("lookup", format!("Canceled {n} waiting galleries"));
             app.lookup.status = None;
         }
         if ui
@@ -2002,19 +2003,27 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// Download one candidate cover in the background (once).
+    /// Download one candidate cover in the background (once; made again from the download
+    /// if its picture was let go meanwhile).
     pub(crate) fn fetch_lookup_cover(&mut self, ctx: &egui::Context, url: String) {
-        if url.is_empty() || self.lookup.covers.contains_key(&url) {
+        if url.is_empty() {
             return;
         }
-        self.lookup.covers.insert(url.clone(), None);
+        let kept = match self.lookup.covers.want(&url) {
+            crate::textures::Need::Nothing => return,
+            crate::textures::Need::Download => None,
+            crate::textures::Need::Decode(file) => Some(file),
+        };
         let (tx, ctx) = (self.events_tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let img = pandeh_lookup::net::Http::default()
-                .get_bytes(&url)
-                .ok()
-                .and_then(|b| pandeh_core::decode::decode(&b).ok());
-            let _ = tx.send(Event::LookupCover(url, img));
+            let file = kept.or_else(|| {
+                let http = pandeh_lookup::net::Http::default();
+                http.get_bytes(&url).ok().map(Arc::new)
+            });
+            let img = file
+                .as_ref()
+                .and_then(|b| pandeh_core::decode::decode(b).ok());
+            let _ = tx.send(Event::LookupCover(url, img, file));
             ctx.request_repaint();
         });
     }
@@ -2129,7 +2138,15 @@ impl App {
         self.lookup.entries = None;
     }
 
-    /// Open the Lookup view on a shelf by name (for screenshots).
+    /// The shelf shown, by the name `show_lookup_shelf` takes.
+    pub fn lookup_shelf_name(&self) -> &'static str {
+        if self.lookup.editions.open {
+            return "Other edition";
+        }
+        self.lookup.shelf.label()
+    }
+
+    /// Open the Lookup view on a shelf by name (for screenshots, and Remember your place).
     pub fn show_lookup_shelf(&mut self, name: &str) {
         if name.to_lowercase().replace(' ', "") == "otheredition" {
             self.lookup.open = true;
@@ -2207,7 +2224,7 @@ fn sort_rows(
     });
 }
 
-/// Draw one list row's text cells; `cols` are (text, x offset, colour).
+/// Draw one list row's text cells; `cols` are (text, x offset, color).
 pub(crate) fn paint_row(
     ui: &egui::Ui,
     rect: egui::Rect,
@@ -2216,17 +2233,12 @@ pub(crate) fn paint_row(
     cells: &[(String, f32, f32, Color32)],
 ) {
     let p = ui.painter();
-    if selected {
-        p.rect_filled(
-            rect,
-            3.0,
-            ui.visuals().selection.bg_fill.gamma_multiply(0.6),
-        );
-    } else if hovered {
-        p.rect_filled(rect, 3.0, ui.visuals().widgets.hovered.weak_bg_fill);
-    }
+    crate::widgets::fill_row(ui, rect, selected, hovered);
+    let weak = ui.visuals().weak_text_color();
+    let lighter = crate::widgets::weak_on(ui.visuals(), selected);
     // A hidden column is 0 wide (widgets::col_layout): nothing of it is drawn.
     for (text, x, w, color) in cells.iter().filter(|c| c.2 > 0.0) {
+        let color = if *color == weak { &lighter } else { color };
         let galley = p.layout_no_wrap(text.clone(), crate::widgets::font(13.0), *color);
         let clip = egui::Rect::from_min_max(
             egui::pos2(rect.min.x + x, rect.min.y),
@@ -2541,7 +2553,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().id_salt("lookup-list").auto_shrink([false, false]).show_rows(ui, ROW_H, ids.len(), |ui, range| {
             for at in range {
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
-                let is_sel = app.lookup.selected == Some(ids[at]) || app.lookup.picked.contains(&ids[at]);
+                let is_sel = crate::widgets::row_lit(app.lookup.picked.len(), app.lookup.picked.contains(&ids[at]), app.lookup.selected == Some(ids[at]));
                 let cells: Vec<(String, f32, f32, Color32)> = if shelf == Shelf::Review {
                     let r = &reviews[at];
                     let best = r.candidates.first();
@@ -2572,7 +2584,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                         (app.dupe_where(e.gallery_id).unwrap_or_default(), cols[6].1, cols[6].2, WARN),
                     ]
                 };
-                paint_row(ui, rect, is_sel, resp.hovered(), &cells);
+                paint_row(ui, rect, is_sel, crate::widgets::row_hovered(ui, &resp), &cells);
                 if is_sel && reveal {
                     resp.scroll_to_me(None);
                 }
@@ -2925,7 +2937,7 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui, statuses: &[QueueStatus], running: 
             app.stop_lookup();
             let n = pandeh_lookup::cancel_waiting(&app.conn).unwrap_or(0);
             app.status = Some(format!("Took {n} waiting galleries off the queue."));
-            pandeh_core::log::info("lookup", format!("Cancelled {n} waiting galleries"));
+            pandeh_core::log::info("lookup", format!("Canceled {n} waiting galleries"));
             app.lookup_changed();
             app.lookup.entries = None;
         }
@@ -3140,7 +3152,8 @@ fn review_head(app: &mut App, ui: &mut egui::Ui, r: &Review, pick: usize) {
     let w = ((ui.available_width() - 12.0) / 2.0).clamp(80.0, 220.0);
     let h = w * 1.42;
     let thumb = candidate_thumb(r, pick);
-    if app.lookup.auto_covers {
+    // One asked for before comes back by itself when its picture was let go meanwhile.
+    if app.lookup.auto_covers || app.lookup.covers.get(&thumb).is_some() {
         app.fetch_lookup_cover(&ctx, thumb.clone());
     }
     let mut fetch = false;
@@ -3148,8 +3161,10 @@ fn review_head(app: &mut App, ui: &mut egui::Ui, r: &Review, pick: usize) {
     let mut grid = false;
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
+            // Under the cover, not past it.
+            ui.set_max_width(w);
             crate::tools::cover(app, ui, r.gallery_id, egui::vec2(w, h));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.weak("Yours");
                 if ui.small_button("Pages").on_hover_text("Every page of your copy as thumbnails, with file names, to compare with the site's (A in the reader). Closing the reader comes back here").clicked() {
                     read = true;
@@ -3207,7 +3222,7 @@ fn review_candidates(
         let meta = candidate_meta(r, i);
         let shown = i == pick;
         let frame = egui::Frame::group(ui.style()).fill(if shown {
-            ui.visuals().selection.bg_fill.gamma_multiply(0.35)
+            crate::widgets::picked_fill(ui.visuals())
         } else {
             Color32::TRANSPARENT
         });
@@ -3241,6 +3256,9 @@ fn review_candidates(
                     }
                     if !m.category.is_empty() {
                         facts.push(m.category.clone());
+                    }
+                    if pandeh_lookup::is_repost(m) {
+                        facts.push("already uploaded (counts for less)".into());
                     }
                 }
                 facts.push(format!("title {:.0}% alike", c.score * 100.0));
@@ -3307,7 +3325,7 @@ fn review_candidates(
     // None of these.
     ui.add_space(6.0);
     let open = app.lookup.none_of_these == Some(r.gallery_id);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.add(egui::Button::selectable(open, "None of these")).on_hover_text("N: enter the right link. Q: skip it, as Skip does").clicked() {
             app.lookup.none_of_these = if open { None } else { Some(r.gallery_id) };
             app.lookup.none_link.clear();
@@ -3392,7 +3410,7 @@ fn compare_box(app: &mut App, ui: &mut egui::Ui, gallery_id: i64, url: &str) {
                 .clicked();
         }
         Some(Status::Reading { read, total }) => {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 crate::widgets::spinner(ui);
                 ui.weak(if *total > 0 {
                     format!("Comparing pages: {read} of {total} listed so far…")
@@ -3476,11 +3494,11 @@ fn entry_details(app: &mut App, ui: &mut egui::Ui, e: &pandeh_lookup::Entry) {
         .spacing([8.0, 3.0])
         .show(ui, |ui| {
             ui.weak("State");
+            let mut what = egui::RichText::new(what);
             if e.state == "failed" {
-                ui.colored_label(WARN, what);
-            } else {
-                ui.label(what);
+                what = what.color(WARN);
             }
+            crate::widgets::fact(ui, what);
             ui.end_row();
             ui.weak("Site");
             ui.label(site_name(&e.site));
@@ -3498,7 +3516,7 @@ fn entry_details(app: &mut App, ui: &mut egui::Ui, e: &pandeh_lookup::Entry) {
             ui.end_row();
             if let Some(url) = &e.source_url {
                 ui.weak("Linked to");
-                ui.hyperlink_to(egui::RichText::new(url).small(), url);
+                crate::widgets::fact_link(ui, url);
                 ui.end_row();
             }
         });
@@ -3572,7 +3590,7 @@ fn entry_details(app: &mut App, ui: &mut egui::Ui, e: &pandeh_lookup::Entry) {
         });
         let typed = app.lookup.entry_link.1.trim();
         if !typed.is_empty() {
-            match pandeh_lookup::recognise(typed) {
+            match pandeh_lookup::recognize(typed) {
                 Some((p, _)) => ui.weak(format!(
                     "A {} gallery: its tags are read from there.",
                     p.name()
@@ -3629,7 +3647,7 @@ fn entry_details(app: &mut App, ui: &mut egui::Ui, e: &pandeh_lookup::Entry) {
     if let Some(url) = e
         .source_url
         .as_deref()
-        .filter(|u| e.state == "done" && pandeh_lookup::recognise(u).is_some())
+        .filter(|u| e.state == "done" && pandeh_lookup::recognize(u).is_some())
     {
         ui.add_space(6.0);
         compare_box(app, ui, e.gallery_id, url);
@@ -3638,7 +3656,7 @@ fn entry_details(app: &mut App, ui: &mut egui::Ui, e: &pandeh_lookup::Entry) {
 
 /// Copy the gallery's title or folder name, for pasting into a site's search.
 fn copy_names(app: &mut App, ui: &mut egui::Ui, gallery_id: i64) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let title = app
             .card(gallery_id)
             .map(|c| c.g.title.clone())

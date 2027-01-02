@@ -1,4 +1,4 @@
-//! Scanner behaviour against real temporary directories. Page files are
+//! Scanner behavior against real temporary directories. Page files are
 //! junk bytes: scans never decode.
 
 use pandeh_core::rusqlite::Connection;

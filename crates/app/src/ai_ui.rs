@@ -976,11 +976,13 @@ pub(crate) fn enabled_setting(app: &mut App, ui: &mut egui::Ui) {
 /// The model server's settings.
 fn server_settings(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     ui.weak("Any server with the OpenAI chat API: Ollama (the address below), llama.cpp's server, LM Studio, vLLM, or a hosted one with an API key. A model that reads pictures (Qwen2.5-VL, Qwen3-VL, Gemma 3) is shown covers as well.");
-    ui.horizontal(|ui| {
+    // The boxes no wider than the sidebar leaves room for beside their names.
+    let room = (ui.available_width() - 64.0).max(100.0);
+    ui.horizontal_wrapped(|ui| {
         ui.label("Address");
         let r = ui.add(
             egui::TextEdit::singleline(&mut app.ai.url)
-                .desired_width(220.0)
+                .desired_width(room.min(220.0))
                 .hint_text(llm::DEFAULT_URL),
         );
         if r.lost_focus() {
@@ -1017,7 +1019,8 @@ fn server_settings(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     } else {
                         app.ai.model.as_str()
                     })
-                    .width(260.0)
+                    .width(room.min(260.0))
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for m in list {
                             ui.selectable_value(&mut app.ai.model, m.clone(), m);
@@ -1027,7 +1030,7 @@ fn server_settings(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             _ => {
                 ui.add(
                     egui::TextEdit::singleline(&mut app.ai.model)
-                        .desired_width(260.0)
+                        .desired_width(room.min(260.0))
                         .hint_text("qwen2.5vl:7b"),
                 );
             }
@@ -1045,12 +1048,12 @@ fn server_settings(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         }
         _ => {}
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("API key");
         ui.add(
             egui::TextEdit::singleline(&mut app.ai.key)
                 .password(true)
-                .desired_width(160.0)
+                .desired_width(room.min(160.0))
                 .hint_text(if app.ai.key_saved {
                     "saved"
                 } else {
@@ -1218,10 +1221,38 @@ fn own_result(app: &mut App, ctx: &egui::Context, s: &Suggestion, choice: Choice
         },
         Choice::None if theirs.is_none() => return Own::AsSuggested,
         Choice::None => Decision::Skip,
+        Choice::Together => return Own::Nothing,
     };
     app.decide(ctx, &r, decision);
     let _ = llm::set_state(&app.conn, s.gallery_id, TASK_REVIEW, "dismissed");
     Own::Decided
+}
+
+/// The one picked was decided on: the next in the list, or the one before the last.
+fn next_after(app: &mut App, ids: &[i64], at: Option<usize>) {
+    let next = at.and_then(|i| ids.get(i + 1).or(i.checked_sub(1).map(|p| &ids[p])));
+    app.ai.selected = next.copied();
+    app.ai.anchor = app.ai.selected;
+    app.ai.detail = None;
+    app.ai.copies = None;
+    app.ai_refresh();
+}
+
+/// Hide the copy with this number of a duplicate group still in the Dupe Checker, which then
+/// has it no more: whether it was hidden.
+fn hide_copy(app: &mut App, ctx: &egui::Context, s: &Suggestion, n: usize) -> bool {
+    let (ids, _) = llm::dupes_group(s);
+    let still = app.ai_dupe_groups().is_none_or(|g| g.contains(&ids));
+    let copies = llm::copies(&app.conn, &ids).unwrap_or_default();
+    let Some(copy) = copies.get(n - 1).filter(|_| still) else {
+        return false;
+    };
+    if app.tools.hidden_ids.contains(&copy.gallery_id) {
+        return false;
+    }
+    app.hide_ids(ctx, vec![copy.gallery_id], true);
+    app.drop_queued_from_dupes();
+    true
 }
 
 /// A choice key on a duplicate group's suggestion: keep that copy, or they aren't duplicates.
@@ -1237,6 +1268,11 @@ fn own_copy(app: &mut App, ctx: &egui::Context, s: &Suggestion, choice: Choice) 
             None => return Own::Nothing,
         },
         Choice::None => None,
+        Choice::Together => {
+            let _ = llm::set_state(&app.conn, s.gallery_id, llm::TASK_DUPES, "dismissed");
+            app.group_galleries(ctx, vec![ids], None);
+            return Own::Decided;
+        }
     };
     if pick == keep {
         return Own::AsSuggested;
@@ -1385,7 +1421,7 @@ fn review_details(
     }
     ui.add_space(6.0);
     if s.state == "new" {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Accept").on_hover_text("Enter. As the Review list's own buttons: links the result (or skips the gallery, for none of them); Tools → Undo takes it back").clicked() {
                 *act = Some((s.clone(), true));
             }
@@ -1845,7 +1881,7 @@ fn not_found_details(
     crate::tools::cover(app, ui, gid, egui::vec2(w, w * 1.42));
     ui.add_space(6.0);
     if s.state == "new" {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let (label, tip) = if s.choice.is_some() {
                 ("Search by this name", "Enter. Searches again on the sites that found nothing, by this name instead of the folder name (the folder isn't renamed); what's found comes back through Review. Tools → Undo takes it back")
             } else {
@@ -1938,7 +1974,11 @@ fn dupes_details(
                     crate::lookup_ui::GOOD
                 } else {
                     ui.visuals().weak_text_color()
-                }));
+                }))
+                .on_hover_text(format!(
+                    "{0} keeps this copy, Ctrl+{0} hides it (Tools → Undo takes either back)",
+                    i + 1
+                ));
                 if ui
                     .add(
                         egui::Label::new(egui::RichText::new(&c.folder_name).small())
@@ -1971,7 +2011,7 @@ fn dupes_details(
     });
     ui.add_space(6.0);
     if s.state == "new" {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let (label, tip) = match keep {
                 Some(_) => ("Keep that copy", "Enter. As the Dupe Checker's Keep: the others' tags, collections and links move to it, and they go to the delete queue (nothing is deleted yet). Tools → Undo takes it back"),
                 None => ("Not duplicates", "Enter. As the Dupe Checker's Not duplicates: never grouped again. Tools → Undo takes it back"),
@@ -2028,7 +2068,7 @@ fn picked_details(
         }
     ));
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.add_enabled(!waiting.is_empty(), egui::Button::new(format!("Accept{}", count(waiting.len())))).on_hover_text("Enter. Each as you would by hand; Tools → Undo takes each back").clicked() {
             *act = Some((waiting.clone(), true));
         }
@@ -2485,7 +2525,15 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
         }
         // A number takes that result, or keeps that copy; Q takes none of them. As the model
         // says, it accepts its suggestion; otherwise it is your own decision instead.
-        if let (Some(choice), [s]) = (ui.input(crate::keys::choice), &targets(app)[..]) {
+        // Ctrl with a number hides that copy, as in the Dupe Checker.
+        let hidden = match (step, ui.input(crate::keys::hide_choice), &targets(app)[..]) {
+            (Step::Dupes, Some(n), [s]) => hide_copy(app, &ctx, s, n),
+            _ => false,
+        };
+        let own_choice = ui.input(crate::keys::choice);
+        if hidden {
+            next_after(app, &ids, at);
+        } else if let (Some(choice), [s]) = (own_choice, &targets(app)[..]) {
             let own = match step {
                 Step::Review => own_result(app, &ctx, s, choice),
                 Step::Dupes => own_copy(app, &ctx, s, choice),
@@ -2494,15 +2542,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
             match own {
                 Own::AsSuggested => act = Some((vec![s.clone()], true)),
                 Own::Nothing => {}
-                Own::Decided => {
-                    let next =
-                        at.and_then(|i| ids.get(i + 1).or(i.checked_sub(1).map(|p| &ids[p])));
-                    app.ai.selected = next.copied();
-                    app.ai.anchor = app.ai.selected;
-                    app.ai.detail = None;
-                    app.ai.copies = None;
-                    app.ai_refresh();
-                }
+                Own::Decided => next_after(app, &ids, at),
             }
         }
     }
@@ -2707,9 +2747,9 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                 let s = &r.s;
                 let gid = s.gallery_id;
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
-                let sel = Some(gid) == app.ai.selected || app.ai.picked.contains(&gid);
+                let sel = crate::widgets::row_lit(app.ai.picked.len(), app.ai.picked.contains(&gid), Some(gid) == app.ai.selected);
                 let cells: Vec<(String, f32, f32, Color32)> = r.cells.iter().zip(&places).map(|((t, c), (x, w))| (t.clone(), *x, *w, *c)).collect();
-                crate::lookup_ui::paint_row(ui, rect, sel, resp.hovered(), &cells);
+                crate::lookup_ui::paint_row(ui, rect, sel, crate::widgets::row_hovered(ui, &resp), &cells);
                 if sel && moved && Some(gid) == app.ai.selected {
                     resp.scroll_to_me(None);
                 }

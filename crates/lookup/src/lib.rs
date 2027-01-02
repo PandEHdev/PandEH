@@ -898,7 +898,7 @@ pub fn other_editions(conn: &Connection) -> Result<Vec<OtherEdition>> {
             continue;
         }
         let site = if site.is_empty() {
-            recognise(&url)
+            recognize(&url)
                 .map(|(p, _)| p.site().to_string())
                 .unwrap_or_default()
         } else {
@@ -1162,7 +1162,7 @@ impl Bracketed {
         };
         // A site with one language (HentaiNexus) leaves it out of its titles.
         if b.language.is_none() {
-            b.language = recognise(&c.url)
+            b.language = recognize(&c.url)
                 .and_then(|(p, _)| p.only_language())
                 .map(str::to_string);
         }
@@ -1258,7 +1258,7 @@ const COVER_PULL: f64 = 0.35;
 pub fn candidate_confidence(c: &Candidate, local_pages: i64) -> f64 {
     let (base, same) = match &c.listing {
         Some(l) => (
-            c.score * page_factor(l.pages, local_pages),
+            c.score * page_factor(l.pages, local_pages) * repost_factor(l),
             l.pages == local_pages,
         ),
         None => (c.score, true),
@@ -1270,6 +1270,25 @@ pub fn candidate_confidence(c: &Candidate, local_pages: i64) -> f64 {
         same,
     )
 }
+
+/// Whether the site tagged this gallery "already uploaded": it had the same one before.
+pub fn is_repost(m: &Metadata) -> bool {
+    m.tags
+        .iter()
+        .any(|(_, name)| name.replace('_', " ") == "already uploaded")
+}
+
+/// What a gallery tagged "already uploaded" keeps of its weight. Of two that fit alike the
+/// other upload comes first, but a copy here can be of a repost: with the same title and page
+/// count one alone still stands above the usual automatic-accept line.
+fn repost_factor(m: &Metadata) -> f64 {
+    if is_repost(m) {
+        REPOST_KEEPS
+    } else {
+        1.0
+    }
+}
+const REPOST_KEEPS: f64 = 0.9;
 
 /// How much a page count difference costs a match. The same count: nothing. More
 /// pages on the site: most likely a newer version of the gallery (an ongoing one,
@@ -1288,7 +1307,8 @@ pub fn page_factor(site_pages: i64, local_pages: i64) -> f64 {
 /// Below this title similarity a candidate is not worth anyone's time.
 /// The matching's version, kept with every decision in the lookup statistics so a
 /// change can be compared with what came before. Raise it whenever scoring changes
-/// (title_score, page_factor, the makers' agreement, thresholds or search words).
+/// (title_score, page_factor, the makers' agreement, thresholds or search words), and
+/// FINDS_MORE with it when it can find what was missed before.
 ///
 /// 2: candidates in the user's favorites score higher (favorite_boost).
 ///
@@ -1297,7 +1317,13 @@ pub fn page_factor(site_pages: i64, local_pages: i64) -> f64 {
 ///
 /// 4: when the first two title searches find nothing, a last one by the longest title words
 /// (of the English half, when the name has romaji and English halves).
-pub const MATCHER: i64 = 4;
+///
+/// 5: a result tagged "already uploaded" weighs less (repost_factor).
+pub const MATCHER: i64 = 5;
+
+/// The last matching that can find a gallery an older one gave up on: those are offered to
+/// be searched again (`older_matching_count`), which costs the site a search each.
+pub const FINDS_MORE: i64 = 4;
 
 /// A statistics event made by this matching.
 fn event<'a>(at: i64, gallery_id: i64, site: &'a str, kind: &'a str) -> stats::Event<'a> {
@@ -2423,8 +2449,8 @@ pub fn search_again_not_found(conn: &Connection, now_ms: i64) -> Result<usize> {
     )?)
 }
 
-/// Not-found and failed galleries whose last search was made by an older matching
-/// than the current one (or before searches were counted), still without a link.
+/// Not-found and failed galleries whose last search was made by a matching older than
+/// FINDS_MORE (or before searches were counted), still without a link.
 const OLDER_MATCHING: &str = "state IN ('none', 'failed') AND gallery_id IN (SELECT id FROM galleries WHERE source_url IS NULL)
      AND COALESCE((SELECT e.matcher FROM lookup_events e WHERE e.gallery_id=lookup_queue.gallery_id AND e.site=lookup_queue.site
                     ORDER BY e.at DESC, e.id DESC LIMIT 1), 0) < ?1";
@@ -2433,7 +2459,7 @@ const OLDER_MATCHING: &str = "state IN ('none', 'failed') AND gallery_id IN (SEL
 pub fn older_matching_count(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row(
         &format!("SELECT COUNT(*) FROM lookup_queue WHERE {OLDER_MATCHING}"),
-        [MATCHER],
+        [FINDS_MORE],
         |r| r.get(0),
     )?)
 }
@@ -2443,7 +2469,7 @@ pub fn older_matching_count(conn: &Connection) -> Result<i64> {
 pub fn search_again_older(conn: &Connection, now_ms: i64) -> Result<usize> {
     Ok(conn.execute(
         &format!("UPDATE lookup_queue SET state='pending', remote='', confidence=0, attempts=0, detail='', queued_at=?2, updated_at=?2 WHERE {OLDER_MATCHING}"),
-        params![MATCHER, now_ms],
+        params![FINDS_MORE, now_ms],
     )?)
 }
 
@@ -2529,7 +2555,7 @@ pub(crate) fn apply(
     if let Some((p, c)) = m
         .origin
         .as_deref()
-        .and_then(recognise)
+        .and_then(recognize)
         .filter(|(p, _)| p.site() != site)
     {
         // Linked to that gallery already (at either address): nothing new to read.
@@ -3385,7 +3411,7 @@ fn step_in(
             let same = m.pages == *pages;
             let confidence = cover_boost(
                 favorite_boost(
-                    score * page_factor(m.pages, *pages),
+                    score * page_factor(m.pages, *pages) * repost_factor(m),
                     score,
                     top.favorite,
                     same,
@@ -4109,7 +4135,7 @@ pub fn run_sites(
 
 /// `run_sites`, with `readers` too: sites switched off for searching that only read the
 /// metadata of galleries linked to them (see `step_in`). Without this, such galleries
-/// waited for ever, with nothing said.
+/// waited forever, with nothing said.
 /// `on_stop` is told each site that stops (a ban, a refusal) and why, when it does, once per run,
 /// while the other sites carry on.
 #[allow(clippy::too_many_arguments)]
@@ -4774,7 +4800,7 @@ pub fn unlink(
         .iter()
         .filter(|(_, s)| !site.is_empty() && same_family(s, &site))
         .collect();
-    let id = |u: &str| recognise(u).map(|(_, c)| c.id);
+    let id = |u: &str| recognize(u).map(|(_, c)| c.id);
     let same_gallery = there
         .iter()
         .any(|(u, _)| u == url || (id(u).is_some() && id(u) == id(url)));
@@ -4831,7 +4857,7 @@ pub fn unlink(
     let next = there
         .into_iter()
         .chain(left.iter())
-        .find_map(|(u, _)| recognise(u));
+        .find_map(|(u, _)| recognize(u));
     let Some((p, c)) = next.filter(|_| fetch) else {
         return Ok(false);
     };
@@ -4845,7 +4871,7 @@ pub fn unlink(
 }
 
 /// Which site a link belongs to and the gallery it points at, if any site knows it.
-pub fn recognise(url: &str) -> Option<(&'static dyn Provider, Candidate)> {
+pub fn recognize(url: &str) -> Option<(&'static dyn Provider, Candidate)> {
     providers()
         .into_iter()
         .find_map(|p| p.gallery_from_url(url).map(|c| (p, c)))
@@ -4853,7 +4879,7 @@ pub fn recognise(url: &str) -> Option<(&'static dyn Provider, Candidate)> {
 
 /// The user says this gallery is the one at `url`: keep the link and queue a
 /// metadata request for it (paced like every other request). Returns the
-/// site, or None when no site recognises the link (it is still kept).
+/// site, or None when no site recognizes the link (it is still kept).
 pub fn link_by_hand(
     conn: &Connection,
     gallery_id: i64,
@@ -4867,7 +4893,7 @@ pub fn link_by_hand(
         "UPDATE lookup_queue SET state='done', detail='linked by hand', updated_at=?2 WHERE gallery_id=?1 AND state IN ('none', 'failed', 'review', 'pending')",
         params![gallery_id, now_ms],
     )?;
-    let Some((p, c)) = recognise(url) else {
+    let Some((p, c)) = recognize(url) else {
         pandeh_core::db::add_source(conn, gallery_id, url, "")?;
         return Ok(None);
     };
@@ -4910,7 +4936,7 @@ pub fn queue_update_checks(conn: &Connection, now_ms: i64, limit: usize) -> Resu
             break;
         }
         // Only a site that says a gallery's versions, by a link that is still its number there.
-        let Some((p, c)) = recognise(&url).filter(|(p, _)| {
+        let Some((p, c)) = recognize(&url).filter(|(p, _)| {
             p.has_versions() && !(p.site() == schale::SITE && schale::old_numbering(&url))
         }) else {
             continue;
@@ -4965,7 +4991,7 @@ fn refresh(conn: &Connection, now_ms: i64, only: Option<&[i64]>) -> Result<usize
         if done.contains(&gid) || only.as_ref().is_some_and(|o| !o.contains(&gid)) {
             continue;
         }
-        let Some((p, c)) = recognise(&url) else {
+        let Some((p, c)) = recognize(&url) else {
             continue;
         };
         done.insert(gid);
@@ -5250,6 +5276,8 @@ fn walk_end(
             provider.name()
         ),
     );
+    let confidence =
+        w.score * page_factor(w.seen[0], pages) * newest.as_ref().map_or(1.0, repost_factor);
     let newest = newest.as_ref().map(|n| (n.title.as_str(), n.pages));
     outcome(
         conn,
@@ -5258,13 +5286,13 @@ fn walk_end(
         site,
         stats::REVIEW,
         "version",
-        w.score * page_factor(w.seen[0], pages),
+        confidence,
         newest,
     )?;
     let remote = json!({"candidates": w.candidates.iter().map(candidate_json).collect::<Vec<_>>(), "metadata": w.newest, "versions": w.seen});
     conn.execute(
         "UPDATE lookup_queue SET state='review', detail='', confidence=?2, remote=?3, updated_at=?4 WHERE gallery_id=?1 AND site=?5",
-        params![gallery, w.score * page_factor(w.seen[0], pages), remote.to_string(), now, site],
+        params![gallery, confidence, remote.to_string(), now, site],
     )?;
     Ok(())
 }

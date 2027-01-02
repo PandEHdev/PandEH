@@ -69,7 +69,7 @@ pub fn top_bar(app: &mut App, ui: &mut egui::Ui) {
                     app.bulk.manager_open = true;
                     ui.close();
                 }
-                if ui.button("Tag highlights").on_hover_text("Colours, weights and hidden tags").clicked() {
+                if ui.button("Tag highlights").on_hover_text("Colors, weights, and hidden tags").clicked() {
                     app.tagstyle.open = true;
                     ui.close();
                 }
@@ -187,6 +187,7 @@ pub fn grid(app: &mut App, ui: &mut egui::Ui) {
         let top = (i / cols) as f32 * row_h;
         Some((top, top + row_h))
     };
+    app.scroll_to_place(&ctx, place);
     keep_in_sight(app, place, place);
     let mut area = egui::ScrollArea::vertical()
         .id_salt("grid")
@@ -207,6 +208,10 @@ pub fn grid(app: &mut App, ui: &mut egui::Ui) {
         ui.set_height(content_h);
         ui.set_width(avail_w);
         app.list_seen = (viewport.min.y, viewport.max.y);
+        let row = viewport.min.y.max(0.0) / row_h;
+        app.place.at = (app.ids.get(row as usize * cols))
+            .filter(|_| row > 0.0)
+            .map(|gid| (*gid, row.fract()));
 
         // Bring the selected tile into view if the keyboard moved it off screen.
         if let Some(sel) = reveal {
@@ -299,19 +304,18 @@ fn tile(
     let in_multi = app.multi.contains(&gid);
     let visuals = ui.visuals();
 
-    if selected || in_multi || resp.hovered() {
-        let fill = if selected || in_multi {
-            visuals
-                .selection
-                .bg_fill
-                .gamma_multiply(if in_multi { 0.85 } else { 0.55 })
+    // With several selected, the current one has only its outline unless it is one of them.
+    let lit = in_multi || (selected && app.multi.is_empty());
+    if lit || resp.hovered() {
+        let fill = if lit {
+            crate::widgets::picked_fill(visuals)
         } else {
             visuals.faint_bg_color
         };
         painter.rect_filled(rect.expand(4.0), 6.0, fill);
     }
 
-    // Hidden, and shown all the same: greyed out, as a file manager does.
+    // Hidden, and shown all the same: grayed out, as a file manager does.
     let hidden = app.tools.hidden_ids.contains(&gid);
     if hidden {
         painter.set_opacity(crate::tools::HIDDEN_OPACITY);
@@ -562,7 +566,7 @@ impl App {
             self.hold = None;
             return;
         };
-        if open.is_some() || same_neighbour(old, at, &self.ids) {
+        if open.is_some() || same_neighbor(old, at, &self.ids) {
             // Lists that came in while the library wasn't drawn: from the one last drawn.
             self.hold = self.hold.filter(|h| h.0 == gid).or(Some((gid, at)));
         } else {
@@ -571,8 +575,8 @@ impl App {
     }
 }
 
-/// Whether the gallery at `at` in `old` still has one of its neighbours beside it in `new`.
-fn same_neighbour(old: &[i64], at: usize, new: &[i64]) -> bool {
+/// Whether the gallery at `at` in `old` still has one of its neighbors beside it in `new`.
+fn same_neighbor(old: &[i64], at: usize, new: &[i64]) -> bool {
     let Some(now) = new.iter().position(|id| *id == old[at]) else {
         return false;
     };
@@ -761,6 +765,7 @@ pub(crate) fn keyboard(app: &mut App, ui: &mut egui::Ui, cols: usize) {
             Action::FullNames => app.toggle_title_parts(&ctx),
             Action::MarkDelete => app.mark_for_deletion(&ctx),
             Action::HideGallery => app.toggle_hidden(&ctx),
+            Action::GroupGalleries => app.group_selected(&ctx),
             Action::Tools => app.tools.open = !app.tools.open,
             Action::Panic => app.panic_hide(&ctx),
             Action::ToggleBlur => app.toggle_blur(),
@@ -778,7 +783,7 @@ fn empty_state(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(8.0);
             ui.label("Add the folder that holds your galleries. Each sub-folder (or .zip/.cbz) with images becomes a gallery.");
             ui.add_space(12.0);
-            // Both buttons centred as one row.
+            // Both buttons centered as one row.
             let font = egui::TextStyle::Button.resolve(ui.style());
             let width = |t: &str| ui.painter().layout_no_wrap(t.to_string(), font.clone(), egui::Color32::WHITE).size().x + 2.0 * ui.spacing().button_padding.x;
             let row = ui.spacing().item_spacing.x + width("Add a library folder") + width("Setup wizard");
@@ -1126,7 +1131,7 @@ fn type_to_jump(app: &mut App, ui: &egui::Ui) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{same_neighbour, scroll_with};
+    use super::{same_neighbor, scroll_with};
 
     #[test]
     fn a_gallery_stays_in_sight_when_others_come_in_above_it() {
@@ -1158,13 +1163,13 @@ mod tests {
     #[test]
     fn a_gallery_that_moved_by_itself_is_not_followed() {
         let old = [1, 2, 3, 4];
-        assert!(same_neighbour(&old, 1, &[9, 1, 2, 3, 4]));
-        assert!(same_neighbour(&old, 1, &[1, 9, 2, 3, 4]));
-        assert!(same_neighbour(&old, 1, &[2, 3, 4]));
+        assert!(same_neighbor(&old, 1, &[9, 1, 2, 3, 4]));
+        assert!(same_neighbor(&old, 1, &[1, 9, 2, 3, 4]));
+        assert!(same_neighbor(&old, 1, &[2, 3, 4]));
         // Rated, in a list by rating: to the other end.
-        assert!(!same_neighbour(&old, 1, &[1, 3, 4, 2]));
-        assert!(!same_neighbour(&old, 1, &[1, 3, 4]));
-        assert!(!same_neighbour(&[1], 0, &[1]));
+        assert!(!same_neighbor(&old, 1, &[1, 3, 4, 2]));
+        assert!(!same_neighbor(&old, 1, &[1, 3, 4]));
+        assert!(!same_neighbor(&[1], 0, &[1]));
     }
 
     #[test]

@@ -366,7 +366,7 @@ impl ReaderBench {
         );
         let _ = writeln!(
             out,
-            "- File-access log: {} accesses, all direct file opens: {}; {} folders touched for {} galleries opened; accesses outside the open gallery and its preloaded neighbour: {} ({}).",
+            "- File-access log: {} accesses, all direct file opens: {}; {} folders touched for {} galleries opened; accesses outside the open gallery and its preloaded neighbor: {} ({}).",
             log.len(),
             verdict(non_open == 0),
             folders.len(),

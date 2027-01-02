@@ -68,6 +68,7 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui, page: SettingsPage) {
             }
             ui.add_space(4.0);
             library_settings(app, ui);
+            crate::groups_ui::settings(app, ui);
         }
         SettingsPage::Reader => reader_settings(app, ui),
         SettingsPage::Browser => crate::companion_ui::settings(app, ui),
@@ -217,7 +218,7 @@ pub struct ToolsUi {
     queue: Option<Vec<Queued>>,
     /// Galleries marked for deletion (badge on tiles).
     pub queued_ids: HashSet<i64>,
-    /// Galleries the user hid (internal:hidden): greyed out where they are shown at all.
+    /// Galleries the user hid (internal:hidden): grayed out where they are shown at all.
     pub hidden_ids: HashSet<i64>,
     /// Galleries the user turned updates off for (internal:updates off).
     pub updates_off: HashSet<i64>,
@@ -272,6 +273,8 @@ pub struct ToolsUi {
 
     pub prefetch: Arc<Prefetch>,
     pub cache_gb: u64,
+    /// Let go of the pages read once the reader has been closed for a while.
+    pub free_memory: bool,
     /// Keep the inbox's newest galleries in the page cache, prefetched after every scan.
     pub prefetch_inbox: bool,
     /// What the last such prefetch took: (inbox galleries, their size, how many fit).
@@ -364,6 +367,7 @@ impl App {
             .and_then(|s| s.parse().ok())
             .unwrap_or(30)
             .clamp(1, 365);
+        self.tools.free_memory = get("free_memory").is_none_or(|s| s == "1");
         self.tools.cache_gb = get("cache_gb").and_then(|s| s.parse().ok()).unwrap_or(20);
         self.tools.prefetch_inbox = get("prefetch_inbox").is_some_and(|s| s == "1");
         self.tools.move_finished = get("move_finished").is_some_and(|s| s == "1");
@@ -864,6 +868,8 @@ impl App {
         if self.tools.busy || self.tools.dupes_scope.is_some() {
             return;
         }
+        // A list shown now that comes out empty is emptied.
+        let had = self.tools.dupes.is_some();
         let tx = self.events_tx.clone();
         self.worker.run(move |conn| {
             // Newer versions come too, with or without duplicates: the library marks both.
@@ -871,7 +877,7 @@ impl App {
             let versions = pandeh_core::versions::find(conn, None)
                 .and_then(|v| pandeh_core::versions::to_newest(conn, v))
                 .unwrap_or_default();
-            if !groups.is_empty() || !versions.is_empty() {
+            if had || !groups.is_empty() || !versions.is_empty() {
                 let _ = tx.send(Event::Dupes(groups, versions));
             }
         });
@@ -1854,14 +1860,7 @@ fn undo_tab(app: &mut App, ui: &mut egui::Ui) {
                     egui::Sense::click(),
                 );
                 let picked = app.tools.undo_picked.contains(&e.id);
-                if picked || resp.hovered() {
-                    let fill = ui.visuals().selection.bg_fill.gamma_multiply(if picked {
-                        0.35
-                    } else {
-                        0.12
-                    });
-                    ui.painter().rect_filled(rect, 2.0, fill);
-                }
+                crate::widgets::fill_row(ui, rect, picked, resp.hovered());
                 let stamp = pandeh_core::log::stamp(e.at);
                 let undone = e.undone_at.is_some();
                 let cells = [
@@ -1993,13 +1992,7 @@ fn undo_tab(app: &mut App, ui: &mut egui::Ui) {
                         egui::vec2(ui.available_width(), 20.0),
                         egui::Sense::click(),
                     );
-                    if resp.hovered() {
-                        ui.painter().rect_filled(
-                            rect,
-                            2.0,
-                            ui.visuals().selection.bg_fill.gamma_multiply(0.12),
-                        );
-                    }
+                    crate::widgets::fill_row(ui, rect, false, resp.hovered());
                     let mut row = ui.new_child(
                         egui::UiBuilder::new()
                             .max_rect(rect)
@@ -2822,14 +2815,7 @@ fn problems_tab(app: &mut App, ui: &mut egui::Ui) {
             let (rect, resp) = ui
                 .allocate_exact_size(egui::vec2(ui.available_width(), 20.0), egui::Sense::click());
             let picked = app.tools.problems_picked.contains(&keys[at]);
-            if picked || resp.hovered() {
-                let fill =
-                    ui.visuals()
-                        .selection
-                        .bg_fill
-                        .gamma_multiply(if picked { 0.35 } else { 0.12 });
-                ui.painter().rect_filled(rect, 2.0, fill);
-            }
+            crate::widgets::fill_row(ui, rect, picked, resp.hovered());
             let what = match p.kind.as_str() {
                 "wrong_extension" => format!("is really .{}", p.detail),
                 "damaged" => "damaged".to_string(),
@@ -3496,6 +3482,7 @@ fn general_settings(app: &mut App, ui: &mut egui::Ui) {
     });
     ui.separator();
     section(app, ui, "When PandEH starts", "settings");
+    crate::place::setting(app, ui);
     if ui
         .checkbox(&mut app.lookup.resume, "Carry on with the online lookup")
         .on_hover_text("If the lookup was running when PandEH closed, it continues once the startup scan is done. A lookup you paused, or a site stopped by a ban or a lost sign-in, stays stopped.")
@@ -4174,6 +4161,29 @@ fn data_settings(app: &mut App, ui: &mut egui::Ui) {
             format!("The inbox: {n} galleries, {}; the cache is {} GB, so the newest {fit} are kept prefetched.", mb(bytes), app.tools.cache_gb)
         });
     }
+    ui.separator();
+
+    section(app, ui, "Memory", "settings");
+    if ui
+        .checkbox(&mut app.tools.free_memory, "Free memory when not reading")
+        .on_hover_text("The pages you read stay in memory, up to about 670 MB, so turning back to them is instant. On: they are let go 3 minutes after the reader is closed, or 10 seconds after the window is minimized or closed to the notification area. Opening one of those galleries again then reads its pages again. Off: they stay until PandEH closes.")
+        .changed()
+    {
+        app.save_setting("free_memory", (app.tools.free_memory as u8).to_string());
+    }
+    let mut now = format!("In use now: {} of pages", mb(app.loader.held() as u64));
+    if let Some(r) = app
+        .gpu_device
+        .as_ref()
+        .and_then(|d| d.generate_allocator_report())
+    {
+        now += &format!(
+            "; {} of graphics memory, {} of it thumbnails",
+            mb(r.total_reserved_bytes),
+            mb(app.tex.held() as u64)
+        );
+    }
+    ui.weak(now);
 }
 
 /// A Settings section's heading, with a "?" to its Help topic.
@@ -4785,7 +4795,7 @@ fn bench_tab(app: &mut App, ui: &mut egui::Ui) {
 /// Settings → Remove PandEH's data: always the last setting.
 fn remove_data_settings(app: &mut App, ui: &mut egui::Ui) {
     ui.strong("Remove PandEH's data");
-    ui.weak("Deletes PandEH's own files from this computer: its data folder (the database, thumbnails, page cache, logs, backups, upscalers), its saved sign-ins and the AI check's API key. Your library folders and galleries are never touched. Delete pandeh.exe yourself afterwards.");
+    ui.weak("Deletes PandEH's own files from this computer: its data folder (the database, thumbnails, page cache, logs, backups, upscalers), its saved sign-ins and the AI check's API key. Your library folders and galleries are never touched. Delete pandeh.exe yourself afterward.");
     // Red, like the other ways of deleting: it removes everything PandEH keeps (after asking).
     let red =
         egui::Button::new(egui::RichText::new("Remove PandEH's data").color(egui::Color32::WHITE))

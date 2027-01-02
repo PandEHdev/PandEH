@@ -14,7 +14,7 @@
 use crate::companion::{self, Known, Sent};
 use crate::download::{self, Fetch, Stop};
 use crate::ehentai::{self, Price};
-use crate::{recognise, Candidate, Failure, Metadata, Transport};
+use crate::{recognize, Candidate, Failure, Metadata, Transport};
 use anyhow::{Context, Result};
 use pandeh_core::chain::{self, Waiting};
 use pandeh_core::db::{get_setting, set_setting};
@@ -754,13 +754,13 @@ impl Ask<'_> {
         }
         let cands: Vec<(Waiting, Candidate)> = list
             .into_iter()
-            .filter_map(|w| recognise(&w.url).map(|(_, c)| (w, c)))
+            .filter_map(|w| recognize(&w.url).map(|(_, c)| (w, c)))
             .take(25)
             .collect();
         let Some((first, _)) = cands.first() else {
             return Ok(Step::Idle);
         };
-        let Some((prov, _)) = recognise(&first.url) else {
+        let Some((prov, _)) = recognize(&first.url) else {
             return Ok(Step::Idle);
         };
         // Err: what to do instead.
@@ -875,7 +875,7 @@ impl Ask<'_> {
         if let Some(v) = meta.versions.clone().filter(|v| v.current > w.newest) {
             mark(conn, w.newest, "gone", now_ms, 0)?;
             let url = format!("https://{host}/g/{}/{}/", v.current, v.current_key);
-            let Some((_, newest)) = recognise(&url) else {
+            let Some((_, newest)) = recognize(&url) else {
                 return Ok(Step::Skipped("One has a newer version still".into()));
             };
             pause();
@@ -1030,7 +1030,7 @@ impl Job<'_> {
         self.asked("asked", gp)
     }
 
-    /// Asked for, with its size: it counts towards the day's.
+    /// Asked for, with its size: it counts toward the day's.
     fn asked(&self, how: &str, gp: i64) -> Result<()> {
         let bytes = self.sent.size.unwrap_or(0);
         mark_sized(self.conn, self.gid, how, self.now_ms, gp, bytes)

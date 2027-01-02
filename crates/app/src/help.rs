@@ -338,6 +338,8 @@ impl App {
             "dupes"
         } else if self.doubles.open && self.doubles.tab == crate::dupes_ui::DupeTab::Versions {
             "versions"
+        } else if self.doubles.open && self.doubles.tab == crate::dupes_ui::DupeTab::Groups {
+            "groups"
         } else if self.ai.open {
             "ai"
         } else if self.doubles.open {

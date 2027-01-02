@@ -83,6 +83,23 @@ pub fn export_library_for(conn: &Connection, only: Option<&[i64]>) -> Result<Val
         }
         cols.push(json!({"name": c.name, "items": items}));
     }
+    // Gallery groups, each its copies' fingerprints with the one that opens first.
+    let mut groups = Vec::new();
+    for g in crate::groups::list(conn)? {
+        let mut items = Vec::new();
+        for id in g.ids() {
+            if only.as_ref().is_none_or(|o| o.contains(&id)) {
+                items.push(conn.query_row(
+                    "SELECT fingerprint FROM galleries WHERE id=?1",
+                    [id],
+                    |r| r.get::<_, String>(0),
+                )?);
+            }
+        }
+        if items.len() > 1 {
+            groups.push(json!({"own_order": g.own_order, "items": items}));
+        }
+    }
     let searches: Vec<Value> = tags::saved_searches(conn)?
         .into_iter()
         .map(|s| json!({"name": s.name, "query": s.query}))
@@ -93,6 +110,7 @@ pub fn export_library_for(conn: &Connection, only: Option<&[i64]>) -> Result<Val
         "exported_at": crate::now_ms(),
         "galleries": galleries,
         "collections": cols,
+        "groups": groups,
         "saved_searches": searches,
     });
     // The whole library also carries its folders, settings and tag highlights, for setting up
@@ -147,7 +165,7 @@ fn merge_highlights(conn: &Connection, doc: &Value) -> Result<()> {
         let id = styles::create_tagset(conn, name)?;
         let here = styles::styles(conn, id)?;
         let mut have: std::collections::HashSet<String> = here.iter().map(|s| s.label()).collect();
-        // A new library's own tagset lists the categories, each in its usual colour.
+        // A new library's own tagset lists the categories, each in its usual color.
         if here.iter().all(styles::is_usual_category) {
             for s in &here {
                 styles::delete_style(conn, id, s.tag_id)?;
@@ -205,6 +223,7 @@ const CARRIED_SETTINGS: &[&str] = &[
     "download_image_originals",
     "download_template",
     "fit_mode",
+    "group_ranking",
     "hide_sidebar",
     "ignore_sizes",
     "lookup_auto_covers",
@@ -230,6 +249,7 @@ const CARRIED_SETTINGS: &[&str] = &[
     "progress_bar",
     "quick_jump",
     "random",
+    "remember_place",
     "rename_template",
     "rescan_minutes",
     "resume_downloads",
@@ -239,6 +259,7 @@ const CARRIED_SETTINGS: &[&str] = &[
     "scaled_decode",
     "share_trash_folder",
     "show_hidden",
+    "show_grouped",
     "show_hidden_galleries",
     "skip_marked",
     "skip_pages",
@@ -443,6 +464,20 @@ fn merge(conn: &mut Connection, doc: &Value) -> Result<(ImportReport, Vec<Value>
             })
             .collect();
         collections::add(&tx, cid, &ids)?;
+    }
+    for g in doc["groups"].as_array().into_iter().flatten() {
+        let fingerprints = g["items"].as_array().into_iter().flatten();
+        let ids: Vec<i64> = fingerprints
+            .filter_map(|fp| {
+                tx.query_row(
+                    "SELECT id FROM galleries WHERE fingerprint=?1 ORDER BY missing LIMIT 1",
+                    [fp.as_str()?],
+                    |r| r.get(0),
+                )
+                .ok()
+            })
+            .collect();
+        crate::groups::import(&tx, &ids, g["own_order"] == true)?;
     }
     for s in doc["saved_searches"]
         .as_array()

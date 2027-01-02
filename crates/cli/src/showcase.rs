@@ -268,7 +268,7 @@ const COLLECTIONS: &[(&str, &[usize])] = &[
     ("Harbor stories", &[0, 2, 6, 9, 16, 22]),
     ("To read next", &[5, 8, 14, 23]),
 ];
-/// Tag highlights: (tag, colour, weight, hidden).
+/// Tag highlights: (tag, color, weight, hidden).
 const HIGHLIGHTS: &[(&str, &str, i64, bool)] = &[
     ("other:fantasy", "#7fc97f", 40, false),
     ("other:travel", "#5aa9e6", 30, false),
@@ -541,7 +541,7 @@ fn scene(gallery: u64, page: u64, w: u32, h: u32) -> image::RgbImage {
     let view = |x: f32, y: f32| -> [f32; 3] {
         for l in (0..layers.len()).rev() {
             if y >= ridge(l, x) {
-                // Far hills fade into the horizon's colour.
+                // Far hills fade into the horizon's color.
                 let fog = 0.75 - l as f32 * 0.22;
                 return lerp(
                     lerp(land, horizon, fog),

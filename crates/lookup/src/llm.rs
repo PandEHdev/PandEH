@@ -1,4 +1,4 @@
-//! A language model PandEH asks for judgements (Tools → AI check): any server that
+//! A language model PandEH asks for judgments (Tools → AI check): any server that
 //! speaks the OpenAI chat completions API: Ollama, llama.cpp's server, LM Studio, vLLM, or a
 //! hosted one with an API key. A model that reads pictures (Qwen2.5-VL, Qwen3-VL, Gemma 3 …)
 //! is also shown covers; any other gets the text alone.

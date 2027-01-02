@@ -91,6 +91,7 @@ const ENTRIES: &[Entry] = &[
     e(P::General, "Titles", "Whole folder name", "full names event circle artist parody language extras title parts shown"),
     e(P::General, "Titles", "Japanese title, when the site has one", "names"),
     e(P::General, "Titles", "Small text", "font size bigger larger scale"),
+    at(P::General, "When PandEH starts", "Remember your place", "Remember your place:", "startup reopen restore last session position scroll filters search view gallery page"),
     e(P::General, "When PandEH starts", "Carry on with the online lookup", "startup resume launch"),
     e(P::General, "When PandEH starts", "Carry on with unfinished downloads", "startup resume launch"),
     e(P::General, "When PandEH starts", "Show what's new after an update", "changelog startup"),
@@ -122,7 +123,7 @@ const ENTRIES: &[Entry] = &[
     e(P::Reader, "Reader", "Decode large pages at screen size", "speed memory quality"),
     e(P::Reader, "Reader", "Stop at the start and end of a gallery", "next previous last page"),
     e(P::Reader, "Reader", "Skip galleries marked for deletion", "next previous delete queue"),
-    at(P::Reader, "Reader", "On-screen info", "On-screen info:", "osd page count file name folder title size zoom overlay text box color background fade"),
+    at(P::Reader, "Reader", "On-screen info", "On-screen info:", "osd page count file name folder title size zoom overlay text box color colour background fade"),
     e(P::Reader, "Reader", "Size and zoom", "on-screen info osd"),
     e(P::Reader, "Reader", "Only for a few seconds after a page turns", "on-screen info osd fade"),
     e(P::Reader, "Reader", "In a window too", "on-screen info osd fullscreen"),
@@ -171,10 +172,13 @@ const ENTRIES: &[Entry] = &[
     at(P::Lookup, "Pace", "Requests a day", "requests a day", "daily limit pace"),
     at(P::Lookup, "", "Sign-in", "Sign-in", "login cookies account api key koakuma exhentai member"),
 
+    e(P::Library, "", "Gallery groups", "translations versions copies as one language"),
+    at(P::Library, "Gallery groups", "Which copy opens", "Which copy opens:", "ranking order preferred language english translator group"),
+
     e(P::DupeChecker, "", "Which copy to keep", "prefer preferred star duplicates"),
     at(P::DupeChecker, "Which copy to keep", "Preferred language", "Language:", "english japanese duplicates"),
     e(P::DupeChecker, "Which copy to keep", "Keep uncensored or decensored copies over censored ones", "edition prefer"),
-    at(P::DupeChecker, "Which copy to keep", "Color or black and white", "Color:", "colorized prefer edition"),
+    at(P::DupeChecker, "Which copy to keep", "Color or black and white", "Color:", "colour colorized colourised prefer edition"),
     e(P::DupeChecker, "Which copy to keep", "Keep copies not tagged already uploaded", "repost original first upload prefer"),
     e(P::DupeChecker, "", "Use the newer copy by itself where the site agrees", "newer versions automatic"),
     e(P::DupeChecker, "", "Also match renamed files", "contents newer versions chapters"),
@@ -193,6 +197,7 @@ const ENTRIES: &[Entry] = &[
     at(P::Data, "Local page cache", "Page cache size", "Size limit", "gb disk clear"),
     at(P::Data, "Local page cache", "Prefetch the current list", "Prefetch the current list", "cache offline"),
     e(P::Data, "Local page cache", "Keep the inbox prefetched", "cache"),
+    e(P::Data, "Memory", "Free memory when not reading", "ram vram graphics pages idle minimized"),
     e(P::Data, "", "Activity log", "what it is doing"),
 
     e(P::Shortcuts, "", "Quick jump: letters jump to galleries in the library; its letter shortcuts move to Alt+letter", "type keyboard"),
@@ -616,7 +621,7 @@ mod tests {
     }
 
     /// The code that draws the pages.
-    const SOURCES: [&str; 13] = [
+    const SOURCES: [&str; 15] = [
         include_str!("tools.rs"),
         include_str!("downloads_ui.rs"),
         include_str!("newer_ui.rs"),
@@ -630,6 +635,8 @@ mod tests {
         include_str!("ai_ui.rs"),
         include_str!("keys.rs"),
         include_str!("stats_ui.rs"),
+        include_str!("place.rs"),
+        include_str!("groups_ui.rs"),
     ];
 
     #[test]

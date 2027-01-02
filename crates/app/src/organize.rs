@@ -66,7 +66,7 @@ pub fn paint_heart(painter: &egui::Painter, center: egui::Pos2, size: f32, color
     ));
 }
 
-/// The favorite toggle as a heart (red when on, grey outline look when off), `size` across.
+/// The favorite toggle as a heart (red when on, gray outline look when off), `size` across.
 pub fn heart_button(ui: &mut egui::Ui, favorite: bool, size: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
     let color = match (favorite, resp.hovered()) {
@@ -103,7 +103,7 @@ pub fn paint_kind(
         egui::Rect::from_center_size(center + egui::vec2(0.0, h * 0.06), egui::vec2(w, h * 0.82));
     if archive {
         painter.rect_filled(body, 1.5, color);
-        // Zipper teeth down the middle, in the background colour.
+        // Zipper teeth down the middle, in the background color.
         let cut = bg;
         let tooth = egui::vec2(w * 0.22, h * 0.1);
         let mut y = body.min.y + h * 0.08;
@@ -129,7 +129,7 @@ pub fn paint_kind(
 /// The site's average rating, in plain yellow stars, as E-Hentai draws it.
 pub const SITE_STARS: Color32 = Color32::from_rgb(255, 205, 60);
 
-/// The colour of your own rating, by band as E-Hentai colours it: red up to 2, green
+/// The color of your own rating, by band as E-Hentai colors it: red up to 2, green
 /// from 2.5 to 4, blue from 4.5.
 pub fn rating_color(rating: f64) -> Color32 {
     if rating <= 2.0 {
@@ -141,7 +141,7 @@ pub fn rating_color(rating: f64) -> Color32 {
     }
 }
 
-/// One star filled to `fill` (0, a half, or whole) in `color`, over a grey outline.
+/// One star filled to `fill` (0, a half, or whole) in `color`, over a gray outline.
 pub fn paint_star_part(
     painter: &egui::Painter,
     center: egui::Pos2,
@@ -896,29 +896,16 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui) {
                         ui.weak("None yet.");
                     }
                     for s in &app.org.saved {
-                        ui.horizontal(|ui| {
-                            let active = app.spec.query.trim() == s.query.trim();
-                            if ui
-                                .selectable_label(active, &s.name)
-                                .on_hover_text(&s.query)
-                                .clicked()
-                            {
-                                apply = Some(s.query.clone());
-                            }
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .small_button("✖")
-                                        .on_hover_text("Remove this saved search")
-                                        .clicked()
-                                    {
-                                        delete = Some(s.id);
-                                    }
-                                },
-                            );
-                        });
+                        let active = app.spec.query.trim() == s.query.trim();
+                        let cross = Some("Remove this saved search");
+                        let (pick, remove) =
+                            crate::widgets::named_row(ui, active, &s.name, &s.query, cross);
+                        if pick {
+                            apply = Some(s.query.clone());
+                        }
+                        if remove {
+                            delete = Some(s.id);
+                        }
                     }
                 });
             ui.separator();
@@ -969,7 +956,7 @@ fn rating_hint(keys: &crate::keys::Bindings) -> String {
 }
 
 /// The details panel's stars: your rating in half stars (a click on a star's left half
-/// gives the half), coloured by band as E-Hentai does, or the site's average in yellow when you have none; then the site's
+/// gives the half), colored by band as E-Hentai does, or the site's average in yellow when you have none; then the site's
 /// average as a number, when known.
 fn stars(ui: &mut egui::Ui, rating: f64, site: f64, site_at: i64, hint: &str) -> Option<f64> {
     let mut set = None;
@@ -1168,7 +1155,10 @@ pub fn details_panel(app: &mut App, ui: &mut egui::Ui) {
             toggle_read = ui.button(if unread { "Mark read" } else { "Mark unread" }).on_hover_text(&read_tip).clicked();
             ui.separator();
             let site_at = app.org.details.as_ref().filter(|d| d.0 == g.id).map_or(0, |d| d.3.site_rating_at);
-            rate = stars(ui, g.rating, g.site_rating, site_at, &stars_hint);
+            // Its size said beforehand, so that it goes on a line of its own where the panel
+            // is too narrow for it after the rest, rather than widening the panel.
+            let w = if g.site_rating > 0.0 { 136.0 } else { 96.0 };
+            rate = ui.allocate_ui(egui::vec2(w, 20.0), |ui| stars(ui, g.rating, g.site_rating, site_at, &stars_hint)).inner;
         });
         let state = if g.finished {
             "finished".to_string()
@@ -1499,19 +1489,22 @@ pub enum Mark {
     Duplicate,
     /// Dupe Checker → Doubled pages.
     PagesTwice,
+    /// Shown with its other copies as one, this many: a gallery group.
+    Grouped(usize),
 }
 
 impl Mark {
     /// The label, kept short to fit beside the cover's corner and the page count.
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Mark::NewVersion => "new version",
-            Mark::NewerCopy => "newer copy",
-            Mark::OlderCopy => "older copy",
-            Mark::InBigger => "chapter",
-            Mark::HoldsChapter => "has chapter",
-            Mark::Duplicate => "duplicate",
-            Mark::PagesTwice => "doubled",
+            Mark::NewVersion => "new version".into(),
+            Mark::NewerCopy => "newer copy".into(),
+            Mark::OlderCopy => "older copy".into(),
+            Mark::InBigger => "chapter".into(),
+            Mark::HoldsChapter => "has chapter".into(),
+            Mark::Duplicate => "duplicate".into(),
+            Mark::PagesTwice => "doubled".into(),
+            Mark::Grouped(n) => format!("{n} copies").into(),
         }
     }
 
@@ -1525,6 +1518,7 @@ impl Mark {
             }
             Mark::Duplicate => "Click: show it in Dupe Checker → Duplicate galleries",
             Mark::PagesTwice => "Click: show it in Dupe Checker → Doubled pages",
+            Mark::Grouped(_) => "A gallery group, shown as one: its other copies are in Details. Click: show it in Dupe Checker → Gallery groups",
         }
     }
 
@@ -1541,6 +1535,7 @@ impl Mark {
             }
             Mark::Duplicate => (Color32::from_rgb(120, 90, 190), Color32::WHITE),
             Mark::PagesTwice => (Color32::from_rgb(45, 105, 175), Color32::WHITE),
+            Mark::Grouped(_) => (crate::groups_ui::COLOR, Color32::WHITE),
         }
     }
 }
@@ -1574,7 +1569,7 @@ pub fn paint_marks_each(
     let mut all = Vec::new();
     for m in marks {
         let (bg, fg) = m.colors();
-        let r = paint_marker(painter, at, size, align, m.label(), bg, fg);
+        let r = paint_marker(painter, at, size, align, &m.label(), bg, fg);
         if down {
             at.y = r.max.y + 3.0 + r.height() / 2.0;
         } else {
@@ -1585,7 +1580,7 @@ pub fn paint_marks_each(
     all
 }
 
-/// One pill standing for several markers ("3 markers", in the first one's colour), for a
+/// One pill standing for several markers ("3 markers", in the first one's color), for a
 /// list row with no room for them all; the details panel's cover shows each. One marker is
 /// shown as itself.
 pub fn paint_marks_summary(
@@ -1613,8 +1608,8 @@ pub fn paint_marks_summary(
     }
 }
 
-/// A small labelled pill. `align` places its left edge (Min), centre or right edge (Max)
-/// at `at`, centred on it vertically; returns its rectangle.
+/// A small labeled pill. `align` places its left edge (Min), center or right edge (Max)
+/// at `at`, centered on it vertically; returns its rectangle.
 pub fn paint_marker(
     painter: &egui::Painter,
     at: egui::Pos2,
@@ -1681,7 +1676,7 @@ impl App {
 /// Whether a newer version is on Koakuma, where the companion sends PandEH the pictures' list
 /// and there is no archive to choose.
 pub fn on_koakuma(url: &str) -> bool {
-    pandeh_lookup::recognise(url).is_some_and(|(p, _)| p.site() == pandeh_lookup::schale::SITE)
+    pandeh_lookup::recognize(url).is_some_and(|(p, _)| p.site() == pandeh_lookup::schale::SITE)
 }
 
 /// Under the title in Details: the site's newer version (with its link) and the

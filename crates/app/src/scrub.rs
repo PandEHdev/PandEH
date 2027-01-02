@@ -654,7 +654,7 @@ impl Anonymizer {
                     self.labels.borrow_mut().galleries.insert(*id);
                     return format!("[link to gallery #{id}]");
                 }
-                let kind = match pandeh_lookup::recognise(p.text) {
+                let kind = match pandeh_lookup::recognize(p.text) {
                     Some((site, _)) => format!("{} link", site.name()),
                     None => "link".to_string(),
                 };

@@ -2,7 +2,7 @@
 
 # PandEH
 
-*Pronounced "Panda"*. An all-in-one gallery manager for downloaded E-Hentai galleries kept on your own drives. It browses, reads, tags and organizes them, finds each one's source page to fill in its tags, takes archive downloads from the browser, and keeps them named and in order. It's built for libraries of tens of thousands of galleries on a network share.
+*Pronounced "Panda"*. An all-in-one gallery manager for downloaded E-Hentai galleries kept on your own drives. It browses, reads, tags and organizes them, finds each one's source page to fill in its tags, takes archive downloads from the browser, and keeps them named and in order. It's built for libraries that are tens of thousands large and up but it works for any size.
 
 It's a single Windows program, written in Rust with a GPU-drawn interface (egui). Everything it knows lives in a local SQLite index: it doesn't scan your library to show a list, so switching galleries, searching and picking a random one stay instant at any library size.
 
@@ -22,7 +22,7 @@ It's a single Windows program, written in Rust with a GPU-drawn interface (egui)
 
 **Reader**
 - Single page, double page (left-to-right or right-to-left) and continuous scroll; fit to screen, width or height, or original size; zoom and pan.
-- Next pages are read ahead and decoded before you turn to them, so page turns land on the next frame even from a slow share.
+- Next pages are read ahead and decoded before you turn to them, so page turns land on the next frame even from a slow drive or share.
 - Page strip, go to page, progress bar, slideshow, animated GIF and WebP, and optional AI upscaling through an external upscaler.
 - Videos inside a gallery open in your default player.
 
@@ -33,11 +33,11 @@ It's a single Windows program, written in Rust with a GPU-drawn interface (egui)
 **Tags and organizing**
 - E-Hentai style namespaced tags (`artist:`, `parody:`, `female:` and so on) plus your own tags. Tags read from a site are kept separate from tags you add yourself, so a re-read never overwrites your edits.
 - Search with tag syntax and autocomplete, saved searches, favorites, 1–5 ratings, collections, read/unread status.
-- Tag highlights as on E-Hentai (importable from its My Tags page), category colours, and a tag manager to rename, merge and delete.
+- Tag highlights as on E-Hentai (importable from its My Tags page), category colors, and a tag manager to rename, merge and delete.
 - Random gallery and shuffle mode within the current search: unread only, skip recently read, weight toward higher ratings.
 - Bulk tagging, bulk rename on disk from the shown title or a naming template (with preview and undo), and renaming one gallery by hand.
 
-![Tag highlights: chosen tags coloured in the list, set up as on E-Hentai's My Tags](docs/screenshots/tag-highlights.png)
+![Tag highlights: chosen tags colored in the list, set up as on E-Hentai's My Tags](docs/screenshots/tag-highlights.png)
 
 **Online lookup** (off until you switch it on)
 - Searches E-Hentai/ExHentai, panda.chaika.moe, Koakuma and HentaiNexus for each gallery by title and page count, then imports its tags, title and category.
@@ -50,8 +50,8 @@ It's a single Windows program, written in Rust with a GPU-drawn interface (egui)
 
 **Browser companion and downloads**
 - A userscript, installed from Settings into a userscript manager ([Violentmonkey](https://violentmonkey.github.io/), for one), adds buttons to gallery pages on E-Hentai, ExHentai, Koakuma, panda.chaika.moe and HentaiNexus. They send the gallery to PandEH to link and tag, and show when you already have it or an older version of it.
-- Archive downloads can be handed to PandEH instead of the browser. It downloads them a few at a time, resumes after interruptions, names them from the gallery's title through your naming template, and links each one to its gallery page when it lands in the library.
-- The script talks only to PandEH on your own computer (`127.0.0.1`, with a key). PandEH never requests archives from E-Hentai itself; you start each one in the browser.
+- Archive downloads can be managed by PandEH instead of the browser. It downloads them a few at a time, resumes after interruptions, names them from the gallery's title through your optional naming template, and links each one to its gallery page when it lands in the library.
+- The script talks only to PandEH on your own computer (`127.0.0.1`, with a key). PandEH never requests archives from E-Hentai itself by default.
 
 ![The Downloads view: archives downloading a few at a time, with progress, speed and time left](docs/screenshots/downloads.png)
 
@@ -70,7 +70,7 @@ It's a single Windows program, written in Rust with a GPU-drawn interface (egui)
 **Privacy**
 - An optional launch password, a panic key (F12) that hides the window at once, and blurred thumbnails (Ctrl+B).
 - Nothing it picks or opens is added to Windows' Recent items.
-- Offline by default: no telemetry. The network is used only by what you switch on or start: the lookup, downloads, the AI check, installing an upscaler, and looking for a new version of PandEH.
+- Offline by default: no telemetry ever. The network is used only by what you switch on or start: the lookup, downloads, the AI check, installing an upscaler, and looking for a new version of PandEH.
 - Your GP is spent only if you turn on downloading newer versions by itself, and never past the limits you set there.
 - Your library files are never changed except by tools you run: delete, rename, pack/unpack and the repair tools. Tags and progress live in the index, not in your gallery folders.
 
@@ -97,7 +97,7 @@ On first start, a short setup walks through library folders, online lookup, sign
 
 App data (index, thumbnails, page cache, backups, logs) lives in `%LOCALAPPDATA%\PandEH`. A file named `portable` beside the executable moves it to a `data` folder there instead.
 
-**To update**, use **Look now** in **Settings → General**, or tick **Look for new versions of PandEH once a day** there (off by default). A new version is installed only when you say so, after its SHA-256 is checked against the one GitHub lists. By hand: quit PandEH, put the new `pandeh.exe` in place of the old one and start it. Your data stays as it is, but an older version may not open it afterwards, so export or back up first if you might go back. **To remove it**, use **Settings → Remove PandEH's data**, then delete the program. Your galleries aren't touched.
+**To update**, use **Look now** in **Settings → General**, or tick **Look for new versions of PandEH once a day** there (off by default). A new version is installed only when you say so, after its SHA-256 is checked against the one GitHub lists. By hand: quit PandEH, put the new `pandeh.exe` in place of the old one and start it. Your data stays as it is, but an older version may not open it afterward, so export or back up first if you might go back. **To remove it**, use **Settings → Remove PandEH's data**, then delete the program. Your galleries aren't touched.
 
 ## Problems and ideas
 

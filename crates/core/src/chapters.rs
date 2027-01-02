@@ -13,7 +13,7 @@ pub struct Chapter {
 }
 
 /// Replace the gallery's chapters with what `site` marks (none clears them), and note when
-/// the site was asked. Ranges that make no sense (backwards, before page 1) are left out.
+/// the site was asked. Ranges that make no sense (backward, before page 1) are left out.
 pub fn set(
     conn: &Connection,
     gallery_id: i64,

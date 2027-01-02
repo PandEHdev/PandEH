@@ -63,12 +63,13 @@ Say what you could not check (a live site, another system) rather than implying 
   don't add a request that spends a user's points or quota without them starting it. The one
   exception, Download newer versions by itself, is off until turned on, held to the limits set
   there, and has all its spending in `crates/lookup/src/newer.rs`: keep it there.
-- **Follow E-Hentai** for tags, namespaces and colours. Decensored, uncensored and colorized
+- **Follow E-Hentai** for tags, namespaces and colors. Decensored, uncensored and colorized
   editions are not the original: never duplicates or newer versions of it.
 
 ## Style
 
 - Comments say why, in plain words. Match the code around you.
+- American spelling everywhere: on screen, in the help, comments, names and commit messages.
 - Labels, menus and settings never show key bindings; those go in the hover text (`KeyTip`).
 - Lists of columns use `list_header` and `col_header`, so they resize alike everywhere.
 - Something being tried out is an ordinary setting, off by default, with "(Experimental)" after

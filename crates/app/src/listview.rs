@@ -91,7 +91,7 @@ pub(crate) fn date(ms: i64) -> String {
 }
 
 /// Draw the five rating stars. Returns the star (1-5) under `click`, if any.
-/// The favorite heart of a row: red on favorites, grey on the row under the pointer.
+/// The favorite heart of a row: red on favorites, gray on the row under the pointer.
 /// Returns true when the click landed on it.
 fn heart(
     painter: &egui::Painter,
@@ -116,7 +116,7 @@ fn heart(
     click.is_some_and(|p| p.distance(center) <= 10.0)
 }
 
-/// The playlist icon of a row, beside the heart: lit when on the playlist, grey on the row
+/// The playlist icon of a row, beside the heart: lit when on the playlist, gray on the row
 /// under the pointer. Returns true when the click landed on it.
 fn list_icon(
     painter: &egui::Painter,
@@ -138,7 +138,7 @@ fn list_icon(
     click.is_some_and(|p| p.distance(center) <= 10.0)
 }
 
-/// Five stars from `left_center`: your rating in half stars, coloured by band as E-Hentai
+/// Five stars from `left_center`: your rating in half stars, colored by band as E-Hentai
 /// does (red, green, blue), or the site's average in yellow when you have none. Returns the
 /// rating a click on them gives (a star's left half is the half star).
 pub(crate) fn stars(
@@ -196,7 +196,7 @@ fn chip(
 ) -> Option<f32> {
     let color = style.and_then(|s| s.color);
     // Flagged tags look as on E-Hentai: dark or light text by brightness, and a
-    // radial gradient between the colour and a shade 32 steps darker.
+    // radial gradient between the color and a shade 32 steps darker.
     let rgb = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
     let look = color.map(styles::chip_colors);
     let fg = look.map_or(Color32::from_gray(215), |l| rgb(l.0));
@@ -207,8 +207,8 @@ fn chip(
     }
     let rect = Rect::from_min_size(pos, egui::vec2(w, CHIP_H));
     match look {
-        Some((_, border, centre, edge)) => {
-            painter.add(radial_rounded(rect, 5.0, rgb(centre), rgb(edge)));
+        Some((_, border, center, edge)) => {
+            painter.add(radial_rounded(rect, 5.0, rgb(center), rgb(edge)));
             painter.rect_stroke(rect, 5.0, Stroke::new(1.0, rgb(border)), StrokeKind::Inside);
         }
         None => {
@@ -229,9 +229,9 @@ fn chip(
     Some(w)
 }
 
-/// A rounded rectangle filled with a radial gradient: `centre` in the middle
+/// A rounded rectangle filled with a radial gradient: `center` in the middle
 /// fading to `edge` at the rim (a fan of triangles from the middle).
-fn radial_rounded(rect: Rect, radius: f32, centre: Color32, edge: Color32) -> egui::Shape {
+fn radial_rounded(rect: Rect, radius: f32, center: Color32, edge: Color32) -> egui::Shape {
     let r = radius.min(rect.height() / 2.0).min(rect.width() / 2.0);
     let mut rim: Vec<egui::Pos2> = Vec::new();
     // Corners clockwise from the top left, each a quarter circle of a few points.
@@ -247,7 +247,7 @@ fn radial_rounded(rect: Rect, radius: f32, centre: Color32, edge: Color32) -> eg
         }
     }
     let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(rect.center(), centre);
+    mesh.colored_vertex(rect.center(), center);
     for p in &rim {
         mesh.colored_vertex(*p, edge);
     }
@@ -354,10 +354,18 @@ pub fn view_menu(app: &mut App, ui: &mut egui::Ui) {
         let label = if n > 0 { format!("Show hidden galleries ({n})") } else { "Show hidden galleries".to_string() };
         if ui
             .checkbox(&mut app.spec.show_hidden_galleries, label)
-            .on_hover_text("Galleries you hid (right-click → Hide), greyed out. Next and previous gallery, Random and Shuffle pass over them; internal:hidden in the search lists only them")
+            .on_hover_text("Galleries you hid (right-click → Hide), grayed out. Next and previous gallery, Random and Shuffle pass over them; internal:hidden in the search lists only them")
             .changed()
         {
             app.save_setting("show_hidden_galleries", (app.spec.show_hidden_galleries as u8).to_string());
+            app.filters_changed(&ctx);
+        }
+        if ui
+            .checkbox(&mut app.spec.show_grouped, "Show every copy of a group")
+            .on_hover_text("Lists each copy of a gallery group by itself, instead of only the one that opens")
+            .changed()
+        {
+            app.save_setting("show_grouped", (app.spec.show_grouped as u8).to_string());
             app.filters_changed(&ctx);
         }
     });
@@ -419,6 +427,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let viewport_h = ui.available_height();
     let rows_at = std::mem::take(&mut app.list_layout.offsets);
     let place = |offsets: &[f32], i: usize| Some((*offsets.get(i)?, *offsets.get(i + 1)?));
+    app.scroll_to_place(&ctx, |i| place(&rows_at, i));
     crate::library::keep_in_sight(
         app,
         |i| place(before.as_deref().unwrap_or(&rows_at), i),
@@ -459,6 +468,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let first = offsets[..n]
             .partition_point(|&y| y <= viewport.min.y)
             .saturating_sub(1);
+        let y = viewport.min.y;
+        app.place.at = (first < n && y > 0.0).then(|| {
+            let (top, bottom) = (offsets[first], offsets[first + 1]);
+            let into = (y - top) / (bottom - top).max(1.0);
+            (app.ids[first], into.clamp(0.0, 1.0))
+        });
         let mut idx = first;
         while idx < n && offsets[idx] < viewport.max.y {
             let rect = Rect::from_min_size(
@@ -513,11 +528,10 @@ fn row(
     let accent = visuals.selection.stroke.color;
     let selected = app.selected == Some(idx);
     let in_multi = app.multi.contains(&gid);
-    let fill = if in_multi {
-        visuals.selection.bg_fill.gamma_multiply(0.8)
-    } else if selected {
-        visuals.selection.bg_fill.gamma_multiply(0.5)
-    } else if resp.hovered() {
+    // With several selected, the current one has only its outline unless it is one of them.
+    let fill = if in_multi || (selected && app.multi.is_empty()) {
+        crate::widgets::picked_fill(&visuals)
+    } else if crate::widgets::row_hovered(ui, &resp) {
         Color32::from_gray(46)
     } else if idx.is_multiple_of(2) {
         Color32::from_gray(33)
@@ -533,7 +547,7 @@ fn row(
             StrokeKind::Inside,
         );
     }
-    // Hidden, and shown all the same: greyed out, as a file manager does.
+    // Hidden, and shown all the same: grayed out, as a file manager does.
     let hidden = app.tools.hidden_ids.contains(&gid);
     if hidden {
         painter.set_opacity(crate::tools::HIDDEN_OPACITY);
@@ -570,7 +584,7 @@ fn row(
             weak,
             fill.to_opaque(),
         );
-        // The site has a newer version: just after the icon (Extended centres it on a line of its own).
+        // The site has a newer version: just after the icon (Extended centers it on a line of its own).
         if style == ListStyle::Extended {
             return (at.center(), None);
         }
@@ -619,10 +633,10 @@ fn row(
         let mid = mx + 70.0;
         let mut y = rect.min.y + 10.0;
         {
-            // The category in E-Hentai's colours; galleries without one (other sites) are "uncategorized".
+            // The category in E-Hentai's colors; galleries without one (other sites) are "uncategorized".
             let tag = tags.iter().find(|t| t.namespace == "category");
             let name = tag.map_or(styles::UNCATEGORIZED, |t| t.name.as_str());
-            // A colour given to the category in a tagset wins over the usual one.
+            // A color given to the category in a tagset wins over the usual one.
             let id = tag.map(|t| t.id).or(app.uncategorized_id);
             let c = id
                 .and_then(|id| app.styles.get(&id))
@@ -700,8 +714,8 @@ fn row(
                 weak,
             );
         }
-        // The heart and the playlist icon side by side, centred in the column together
-        // (one shown alone is centred itself).
+        // The heart and the playlist icon side by side, centered in the column together
+        // (one shown alone is centered itself).
         let on_list = app.playlist.contains(gid);
         let both = (g.favorite || hovered) && (on_list || hovered);
         let off = if both { 10.0 } else { 0.0 };
@@ -1068,7 +1082,7 @@ impl Default for TagStyleUi {
     }
 }
 
-/// A colour swatch with a picker, and the matching hex field. Returns true when `hex` changed to a usable value.
+/// A color swatch with a picker, and the matching hex field. Returns true when `hex` changed to a usable value.
 fn color_field(ui: &mut egui::Ui, hex: &mut String) -> bool {
     let mut changed = false;
     let mut rgb = styles::parse_color(hex).unwrap_or([0, 0, 0]);
@@ -1086,7 +1100,7 @@ fn color_field(ui: &mut egui::Ui, hex: &mut String) -> bool {
     changed
 }
 
-/// The tag highlight menu: tagsets, and per tag a colour, a 0-100 weight and "hidden".
+/// The tag highlight menu: tagsets, and per tag a color, a 0-100 weight and "hidden".
 pub fn tag_highlights(app: &mut App, ctx: &egui::Context) {
     if !app.tagstyle.open {
         return;
@@ -1113,7 +1127,7 @@ pub fn tag_highlights(app: &mut App, ctx: &egui::Context) {
 
     // Read from the credential store once, not every frame.
     let signed_in = app.signed_in(pandeh_lookup::ehentai::SITE);
-    // Weight fields committed this frame: re-read from the stored value afterwards.
+    // Weight fields committed this frame: re-read from the stored value afterward.
     let mut weight_done: Vec<i64> = Vec::new();
     let mut open = true;
     let mut changed = false;
@@ -1146,7 +1160,7 @@ pub fn tag_highlights(app: &mut App, ctx: &egui::Context) {
                 let _ = styles::update_tagset(&app.conn, set.id, &set.name, set.enabled, &t.set_hex);
                 changed = true;
             }
-            ui.weak("default colour");
+            ui.weak("default color");
         });
         if let Some((is_new, name)) = &mut t.naming {
             let mut done = false;
@@ -1156,7 +1170,7 @@ pub fn tag_highlights(app: &mut App, ctx: &egui::Context) {
                 edit.request_focus();
                 if ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     if !name.trim().is_empty() {
-                        // A new tagset starts with the categories, as the Default one has them, to recolour.
+                        // A new tagset starts with the categories, as the Default one has them, to recolor.
                         let _ = if *is_new { styles::create_tagset(&app.conn, name).and_then(|id| styles::add_categories(&app.conn, id)).map(|_| ()) } else { styles::update_tagset(&app.conn, set.id, name, set.enabled, &set.color) };
                         changed = true;
                     }
@@ -1377,7 +1391,7 @@ Tags of this name added later are covered too.");
             }
             if ui
                 .button("Add categories")
-                .on_hover_text("Adds every gallery category, and \"uncategorized\", to this tagset in its usual colour at weight 100, so they are listed first and can be recoloured here. Categories already in the tagset are left as they are.")
+                .on_hover_text("Adds every gallery category, and \"uncategorized\", to this tagset in its usual color at weight 100, so they are listed first and can be recolored here. Categories already in the tagset are left as they are.")
                 .clicked()
             {
                 match styles::add_categories(&app.conn, set.id) {

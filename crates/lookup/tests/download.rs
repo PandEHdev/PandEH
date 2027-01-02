@@ -18,7 +18,7 @@ fn archive(size: usize, seed: u8) -> Vec<u8> {
     v
 }
 
-/// Serves files by URL, honouring ranges. A URL in `drop_once` breaks off after
+/// Serves files by URL, honoring ranges. A URL in `drop_once` breaks off after
 /// its first `drop_at` bytes the first time; `slow` paces reads.
 struct Server {
     files: Mutex<Vec<(String, Vec<u8>, u16)>>,

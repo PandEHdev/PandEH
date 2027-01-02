@@ -15,6 +15,7 @@ mod editions_ui;
 mod find;
 mod fonts;
 mod gpu;
+mod groups_ui;
 mod help;
 mod jobs;
 mod keys;
@@ -25,6 +26,7 @@ mod lookup_ui;
 mod newer_ui;
 mod notify;
 mod organize;
+mod place;
 mod playlist;
 mod rbench;
 mod reader;
@@ -474,6 +476,7 @@ fn main() -> eframe::Result {
             };
             setup.native_adapter_selector = Some(gpu::selector(choice, setup.power_preference));
         }
+        gpu::small_blocks(setup);
     }
     let result = eframe::run_native(
         "PandEH",
@@ -527,7 +530,12 @@ pub enum Event {
     /// An upscaler install finished (with this message).
     UpscalerInstalled(String),
     /// A candidate cover requested from the review list arrived (or failed).
-    LookupCover(String, Option<pandeh_core::decode::Rgba>),
+    /// A cover for the lookup: its address, the picture, and the file it came from.
+    LookupCover(
+        String,
+        Option<pandeh_core::decode::Rgba>,
+        Option<Arc<Vec<u8>>>,
+    ),
     /// A sign-in was stored in the background (ExHentai's cookie fetched): re-read it.
     LookupSignedIn(String),
     /// Setting up from a library export finished (the setup wizard).
@@ -594,7 +602,7 @@ pub struct App {
     pub list_layout: listview::Layout,
     /// Tags per gallery, for the rows on screen.
     pub gtags: HashMap<i64, Arc<Vec<pandeh_core::tags::Tag>>>,
-    /// Tag highlights in effect: tag id -> colour, weight, hidden.
+    /// Tag highlights in effect: tag id -> color, weight, hidden.
     pub styles: HashMap<i64, pandeh_core::styles::Effective>,
     /// The `category:uncategorized` tag, for galleries without a category.
     pub uncategorized_id: Option<i64>,
@@ -623,6 +631,8 @@ pub struct App {
     /// What the list shown was read for.
     pub listed_for: Option<(query::ListSpec, pandeh_core::meta::TitleParts)>,
     pub grid_stats: library::GridStats,
+    /// Remember your place (Settings → General).
+    pub place: place::PlaceUi,
 
     pub scan: Option<Arc<scan::ScanProgress>>,
     /// The running scan is one PandEH started by itself.
@@ -639,7 +649,13 @@ pub struct App {
     pub reader: Option<reader::Reader>,
     /// Galleries put aside to read in order (not kept across starts).
     pub playlist: playlist::Playlist,
+    /// Gallery groups: copies shown as one.
+    pub groups: groups_ui::GroupsUi,
     pub loader: pandeh_core::pages::PageLoader,
+    /// What draws, to ask how much memory it holds (Settings → Data → Memory).
+    pub gpu_device: Option<eframe::wgpu::Device>,
+    /// Since when nobody is reading (see maybe_release_pages).
+    pages_idle: Option<Instant>,
     pub fit: pandeh_core::pages::Fit,
     pub fullscreen: bool,
     /// The reader opens in a window of its own (to move to another monitor) beside the library.
@@ -767,10 +783,18 @@ impl App {
             .and_then(|s| s.parse().ok())
             .unwrap_or(200.0);
 
-        // Show the grid straight from the index; the filesystem is reconciled afterwards.
+        // Show the grid straight from the index; the filesystem is reconciled afterward.
         spec.show_hidden = db::get_setting(&conn, "show_hidden").is_some_and(|s| s == "1");
         spec.show_hidden_galleries =
             db::get_setting(&conn, "show_hidden_galleries").is_some_and(|s| s == "1");
+        spec.show_grouped = db::get_setting(&conn, "show_grouped").is_some_and(|s| s == "1");
+        // A search asked for on the command line, or a benchmark, starts from there instead.
+        let scripted =
+            args.query.is_some() || args.bench_grid.is_some() || args.bench_reader.is_some();
+        let place = place::saved(&conn).filter(|_| !scripted);
+        if let Some(p) = &place {
+            place::put_back_filters(&conn, p, &mut spec);
+        }
         let rows = query::list_rows(&conn, &spec, listview::load_title_parts(&conn).0)?;
         let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
 
@@ -821,7 +845,9 @@ impl App {
             list_gen: 0,
             cards: HashMap::new(),
             thumbs,
-            tex: textures::TexCache::new(256 << 20),
+            tex: textures::TexCache::new(320 << 20),
+            gpu_device: cc.wgpu_render_state.as_ref().map(|r| r.device.clone()),
+            pages_idle: None,
             failed: HashSet::new(),
             tile_w,
             selected: None,
@@ -833,6 +859,7 @@ impl App {
             list_seen: (0.0, 0.0),
             listed_for: None,
             grid_stats: library::GridStats::default(),
+            place: Default::default(),
             scan: None,
             scan_by_itself: false,
             last_scan: None,
@@ -851,6 +878,7 @@ impl App {
             rbench,
             reader: None,
             playlist: Default::default(),
+            groups: Default::default(),
             loader,
             fit,
             fullscreen: false,
@@ -1168,9 +1196,11 @@ impl App {
             app.scan_by_itself(&ctx);
         } else if app.rbench.is_none() {
             app.refresh_doubles();
+            app.refresh_groups();
             app.load_saved_dupes();
             app.queue_background_covers(None);
         }
+        app.go_to_place(place);
         Ok(app)
     }
 
@@ -1460,11 +1490,11 @@ impl App {
                             self.reveal = self.selected;
                         }
                         // Back from the reader: the gallery it showed, wherever the new list has it.
-                        if let Some(pos) = self
-                            .reveal_gid
-                            .take()
-                            .and_then(|g| self.ids.iter().position(|&x| x == g))
-                        {
+                        // Another copy of a gallery group: the one listed for it.
+                        if let Some(pos) = self.reveal_gid.take().and_then(|g| {
+                            let at = |g: i64| self.ids.iter().position(|&x| x == g);
+                            at(g).or_else(|| self.groups.of(g)?.ids().into_iter().find_map(at))
+                        }) {
                             self.selected = Some(pos);
                             self.anchor = Some(pos);
                             self.reveal = Some(pos);
@@ -1474,7 +1504,14 @@ impl App {
                 }
                 Event::Offline(set) => self.offline = set,
                 Event::RandomPick(pick) => self.random_picked(pick),
-                Event::TagsChanged(gid) => self.tags_changed(gid),
+                Event::TagsChanged(gid) => {
+                    self.tags_changed(gid);
+                    // Its language or translator may rank it otherwise now.
+                    if self.groups.of(gid).is_some() {
+                        self.refresh_groups();
+                        self.refresh_list(ctx);
+                    }
+                }
                 Event::DataChanged => self.data_changed(ctx),
                 Event::JobDone(done) => done(self, ctx),
                 Event::Message(msg) => {
@@ -1531,7 +1568,7 @@ impl App {
                     self.tools.message = Some(msg.clone());
                     self.status = Some(msg);
                 }
-                Event::LookupCover(url, img) => self.lookup_cover(ctx, url, img),
+                Event::LookupCover(url, img, file) => self.lookup_cover(ctx, url, img, file),
                 Event::DownloadEnded(ended) => self.download_ended(ctx, ended),
                 Event::Ping(ping) => self.ping(ctx, ping),
                 Event::OpenFromBrowser(id, focus) => self.open_from_browser(ctx, id, focus),
@@ -1675,6 +1712,29 @@ impl App {
         }
     }
 
+    /// Pages stay in memory to turn back to (up to some 670 MB). Once the reader has been
+    /// closed for a few minutes, or soon after the window is minimized or closed to the
+    /// notification area, they are let go, but for those an open gallery is showing.
+    fn maybe_release_pages(&mut self, ctx: &egui::Context) {
+        const CLOSED: Duration = Duration::from_secs(3 * 60);
+        const AWAY: Duration = Duration::from_secs(10);
+        let away = self.notify.hidden || ctx.input(|i| i.viewport().minimized == Some(true));
+        // In a window of its own the reader goes on with the library minimized.
+        let reading = self.reader.is_some() && (!away || self.reader_window);
+        if reading || !self.tools.free_memory {
+            self.pages_idle = None;
+            return;
+        }
+        let since = *self.pages_idle.get_or_insert_with(Instant::now);
+        if self.loader.held() == 0 {
+            return;
+        }
+        match (if away { AWAY } else { CLOSED }).checked_sub(since.elapsed()) {
+            Some(left) if !left.is_zero() => ctx.request_repaint_after(left),
+            _ => self.loader.release(),
+        }
+    }
+
     /// Upload finished thumbnails, a bounded number per frame.
     fn pump_thumbnails(&mut self, ctx: &egui::Context) {
         let begin = Instant::now();
@@ -1785,6 +1845,7 @@ impl eframe::App for App {
     /// Closing with the reader in its own window: where that window was is kept (written
     /// now, not through the worker, which may not run again).
     fn on_exit(&mut self) {
+        self.keep_place(None);
         if let (true, Some(r)) = (self.reader.is_some(), self.reader_window_rect) {
             let _ = db::set_setting(
                 &self.conn,
@@ -1817,7 +1878,9 @@ impl eframe::App for App {
         self.maybe_look_for_update(ctx);
         self.maybe_get_newer(ctx);
         self.say_downloads_ended(ctx);
+        self.keep_place(Some(ctx));
         self.tray_logic(ctx);
+        self.maybe_release_pages(ctx);
         stalled("Taking in finished work", start.elapsed());
     }
 
@@ -1827,6 +1890,7 @@ impl eframe::App for App {
         self.frame += 1;
         self.follow_monitor_for_text(&ctx);
         self.org.typing = ctx.memory(|m| m.focused().is_some());
+        widgets::note_row_keys(&ctx);
         self.thumbs.tick();
         self.pump_thumbnails(&ctx);
         // Where the main window is (not while minimized), saved when the app closes.
@@ -1879,6 +1943,7 @@ impl eframe::App for App {
             }
             bulk::tag_manager(self, &ctx);
             bulk::rename_window(self, &ctx);
+            groups_ui::translator_window(self, &ctx);
             self.mytags_from_browser(&ctx);
             listview::tag_highlights(self, &ctx);
             tools::window(self, &ctx);

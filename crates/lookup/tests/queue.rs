@@ -2111,20 +2111,20 @@ fn a_decensored_uncensored_or_colorized_edition_is_never_taken_for_the_original(
 
 #[test]
 fn a_link_entered_by_hand_is_kept_and_its_tags_fetched() {
-    let (p, cand) = pandeh_lookup::recognise("e-hentai.org/g/123/abcdef0123").unwrap();
+    let (p, cand) = pandeh_lookup::recognize("e-hentai.org/g/123/abcdef0123").unwrap();
     assert_eq!(
         (p.site(), cand.url.as_str()),
         (SITE, "https://e-hentai.org/g/123/abcdef0123/")
     );
     assert_eq!(
-        pandeh_lookup::recognise("https://exhentai.org/g/9/ff/?p=2")
+        pandeh_lookup::recognize("https://exhentai.org/g/9/ff/?p=2")
             .unwrap()
             .0
             .site(),
         EX_SITE
     );
-    assert!(pandeh_lookup::recognise("https://example.org/g/1/a/").is_none());
-    assert!(pandeh_lookup::recognise("https://e-hentai.org/tag/artist:x").is_none());
+    assert!(pandeh_lookup::recognize("https://example.org/g/1/a/").is_none());
+    assert!(pandeh_lookup::recognize("https://e-hentai.org/tag/artist:x").is_none());
 
     let clock = FakeClock(Cell::new(1_700_000_000_000));
     let site = FakeSite::new(&clock);
@@ -2809,7 +2809,7 @@ fn a_signed_in_exhentai_is_searched_instead_of_ehentai() {
         .unwrap()
         .is_empty());
 
-    // Cancelling takes the waiting ones off; the not-found result stays.
+    // Canceling takes the waiting ones off; the not-found result stays.
     assert_eq!(pandeh_lookup::cancel_waiting(&conn).unwrap(), 3);
     let left: i64 = conn
         .query_row("SELECT COUNT(*) FROM lookup_queue", [], |r| r.get(0))
@@ -3906,7 +3906,7 @@ fn statistics_count_what_the_lookup_decided_and_what_review_made_of_it() {
 #[test]
 fn favorites_are_read_from_the_results_and_lift_a_close_title() {
     use pandeh_lookup::{ehentai, favorite_boost};
-    // The site draws a favorite's date in its category's colour; others plainly.
+    // The site draws a favorite's date in its category's color; others plainly.
     let plain = extended_row("e-hentai.org", 11, &remote_title(11), 12);
     let fav = extended_row("e-hentai.org", 12, &remote_title(12), 12)
         .replace(r#"<div id="posted_12">"#, r#"<div style="border-color:#000;background-color:rgba(0,0,0,.1)" onclick="popUp('https://exhentai.org/gallerypopups.php?gid=12&amp;t=abc&amp;act=addfav',675,415)" id="posted_12" title="Downloaded">"#);
@@ -4208,10 +4208,11 @@ fn the_improved_matching_searches_again_only_what_an_older_one_gave_up_on() {
     };
     // 0: searched by an older matching. 1: older, then again by the current one.
     // 2: never counted (before statistics). 3: failed under an older one.
-    event(ids[0], 10, pandeh_lookup::MATCHER - 1);
-    event(ids[1], 10, pandeh_lookup::MATCHER - 1);
-    event(ids[1], 20, pandeh_lookup::MATCHER);
-    event(ids[3], 10, pandeh_lookup::MATCHER - 1);
+    let old = pandeh_lookup::FINDS_MORE - 1;
+    event(ids[0], 10, old);
+    event(ids[1], 10, old);
+    event(ids[1], 20, pandeh_lookup::FINDS_MORE);
+    event(ids[3], 10, old);
     assert_eq!(pandeh_lookup::older_matching_count(&conn).unwrap(), 3);
     assert_eq!(pandeh_lookup::search_again_older(&conn, 50).unwrap(), 3);
     let waiting: Vec<i64> = pandeh_lookup::entries(&conn, &["pending"], 100)
@@ -4226,6 +4227,61 @@ fn the_improved_matching_searches_again_only_what_an_older_one_gave_up_on() {
             && !waiting.contains(&ids[1])
     );
     assert_eq!(pandeh_lookup::older_matching_count(&conn).unwrap(), 0);
+}
+
+#[test]
+fn a_reupload_weighs_less_but_can_still_be_the_match() {
+    let candidate = |id: &str, score: f64, tags: &[(&str, &str)]| {
+        let tags = tags.iter().map(|t| (t.0.to_string(), t.1.to_string()));
+        pandeh_lookup::Candidate {
+            id: id.into(),
+            token: "ab".into(),
+            title: "[Artist] Some Title".into(),
+            url: String::new(),
+            score,
+            listing: Some(pandeh_lookup::Metadata {
+                tags: tags.collect(),
+                ..metadata_of(20)
+            }),
+            favorite: false,
+            cover_match: false,
+            favcat: String::new(),
+        }
+    };
+    let sure = |c: &pandeh_lookup::Candidate| pandeh_lookup::candidate_confidence(c, 20);
+    let first = candidate("1", 1.0, &[("artist", "someone")]);
+    let again = candidate("2", 1.0, &[("other", "already uploaded")]);
+    assert_eq!(sure(&first), 1.0);
+    // Below the first upload, and alone still enough to be accepted by itself (85%).
+    assert!((sure(&again) - 0.9).abs() < 1e-9);
+    // Clearly the better title: the reupload stays the first choice.
+    assert!(sure(&again) > sure(&candidate("3", 0.8, &[])));
+    // Among your favorites it is most likely the copy you have.
+    let favorite = pandeh_lookup::Candidate {
+        favorite: true,
+        ..again
+    };
+    assert!((sure(&favorite) - 0.95).abs() < 1e-9);
+}
+
+/// What a results page says of a gallery with this many pages, and nothing else.
+fn metadata_of(pages: i64) -> pandeh_lookup::Metadata {
+    pandeh_lookup::Metadata {
+        id: "1".into(),
+        title: "[Artist] Some Title".into(),
+        title_jpn: String::new(),
+        category: String::new(),
+        pages,
+        tags: Vec::new(),
+        thumb: String::new(),
+        versions: None,
+        origin: None,
+        rating: None,
+        size: None,
+        posted: None,
+        moved_from: None,
+        chapters: None,
+    }
 }
 
 #[test]
